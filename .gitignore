@@ -1,0 +1,18 @@
+# The project is generated from project.yml. Committing it would mean two sources of truth,
+# and CI regenerates before every build anyway, so a checked-in copy would only ever be stale.
+*.xcodeproj
+*.xcworkspace
+
+# Build products
+build/
+DerivedData/
+*.ipa
+*.dSYM.zip
+
+# Xcode's per-user state
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+
+# macOS
+.DS_Store

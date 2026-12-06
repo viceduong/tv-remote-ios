@@ -1,0 +1,142 @@
+name: build-ipa
+
+# Two independent jobs, because they answer different questions:
+#
+#   test   — is the logic right? Runs the pure-logic suite on a simulator. This is the only
+#            thing in the repository that ever *executes* the Swift code: there is no Mac in
+#            the dev loop, so a red test here is the earliest signal available.
+#   build  — does it compile for the device, and does the .ipa claim iOS 15?
+#
+# The build job is deliberately not gated on the tests: the .ipa is the deliverable, and a
+# failing assertion in a parser should not stand between you and a remote that works. Read the
+# test result as a second, louder console.
+#
+# Nothing here needs a certificate or a team: the artifact is sideloaded by whoever owns the
+# phone, and signing it in CI would require secrets this repository must not hold.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  SCHEME: TVRemote
+  PROJECT: TVRemote.xcodeproj
+  DESTINATION: generic/platform=iOS
+
+jobs:
+  test:
+    name: Unit tests (simulator)
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: xcodebuild -version
+
+      # Pinned to the latest release asset rather than Homebrew: one download, no taps, and no
+      # second package manager in the critical path.
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip \
+            -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcgen
+          echo "/tmp/xcgen/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available \
+            | grep -oE '^ +iPhone [^(]+\([0-9A-F-]{36}\)' \
+            | head -1 \
+            | grep -oE '[0-9A-F-]{36}')
+          if [[ -z "$SIM_ID" ]]; then
+            echo "error: no iPhone simulator is available on this runner" >&2
+            xcrun simctl list devices available >&2
+            exit 1
+          fi
+          echo "simulator: $SIM_ID"
+          xcodebuild test \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO
+
+  build:
+    name: Unsigned .ipa
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip \
+            -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcgen
+          echo "/tmp/xcgen/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        # -quiet keeps the log to warnings and errors; piping through xcbeautify would buy
+        # prettier output at the cost of another install in CI, for a log nobody reads unless
+        # the build broke.
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "$DESTINATION" \
+            -derivedDataPath build \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      # The whole point of the app is that it installs on an iPhone stuck on 15.6.1, and the
+      # deployment target can drift silently (a dependency, a stray setting). This turns that
+      # into a build failure instead of an install failure on the phone.
+      - name: Verify the minimum iOS version
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/TVRemote.app
+          test -d "$APP"
+          MIN=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
+          echo "MinimumOSVersion=$MIN"
+          test "$MIN" = "15.0"
+
+      - name: Package .ipa
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/TVRemote.app
+          rm -rf build/ipa TVRemote.ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          # -y keeps symlinks as symlinks; an .ipa is a zip of Payload/, nothing more.
+          (cd build/ipa && zip -qry ../../TVRemote.ipa Payload)
+          du -h TVRemote.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TVRemote-ipa
+          path: TVRemote.ipa
+          if-no-files-found: error
+          retention-days: 30

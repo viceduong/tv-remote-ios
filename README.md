@@ -1,0 +1,123 @@
+# TV Remote
+
+An iPhone remote for the Sony BRAVIA in the living room, over Wi-Fi. It drives the TV exactly
+the way `D:/plex-tv/TV-DRIVING.md` does — **adb over TCP port 5555** — with the adb host
+protocol implemented inside the app, since iOS has no adb client and the TV offers no modern
+remote API (Android TV 7.0 predates the Google TV remote protocol v2).
+
+```
+iPhone ── TCP 5555 ── BRAVIA KD-49X8000C (Android TV 7.0)
+        adb: CNXN / AUTH(RSA) / OPEN shell: / OPEN sync:
+```
+
+- D-pad, back/home/menu/info, media transport, hold-to-repeat volume, wake/sleep
+- App launcher by package (`monkey -c android.intent.category.LEANBACK_LAUNCHER`)
+- Plex library deep links (`plex://libraries/<id>/source/<n>/<library|recommended>`)
+- Live status: foreground app, power state, playback state — one `adb shell` round trip
+- Screenshot of what is on screen
+- Keyboard entry (`input text`), because searching a library with a D-pad is miserable
+- Network scan for the TV, since its address is DHCP and has already moved twice
+- Raw `adb shell` console for everything without a button
+
+Protocol details, including the adb wire format and the 524-byte Android public key blob, are
+in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Build
+
+The app is plain SwiftUI with no third-party dependencies; the deployment target is **iOS 15.0**
+(it is built to run on an iPhone on 15.6.1), and it needs Xcode 16+ (the project uses a
+file-system-synchronized group).
+
+Staying on SwiftUI 3 is a deliberate constraint, not an oversight: the UI avoids `@Observable`,
+`NavigationStack`, `Grid`, `presentationDetents` and `.scrollIndicators` — all iOS 16/17 — in
+favour of `ObservableObject`/`@Published`, `NavigationView`, hand-built stacks, plain `.sheet`
+and `ScrollView(showsIndicators:)`. Nothing else in the app touches API newer than iOS 15:
+Swift concurrency, `NWConnection` and `SecKey` are all back-deployed far enough.
+
+| iOS | Works | How to install |
+| --- | --- | --- |
+| 15.0 – 15.8 | yes — the target | Sideloadly / AltStore / SideStore / Xcode |
+| 16.0 – 18.x | yes | same |
+| 15.0 – 16.6.1 | yes — also 17.0 on TrollStore | TrollStore (permanent signing) |
+
+The `.ipa` is produced unsigned; a free Apple ID signs it for 7 days, a paid one for a year.
+
+```bash
+# macOS, Xcode 16+
+brew install xcodegen        # optional; project.yml is the canonical definition
+./scripts/build-ipa.sh       # → build/TVRemote.ipa (unsigned)
+```
+
+Without a Mac, push to GitHub and take the artifact from the **build-ipa** workflow
+(*Actions ▸ build-ipa ▸ TVRemote-ipa*). That workflow installs XcodeGen and builds with
+`CODE_SIGNING_ALLOWED=NO`, so it needs no certificates.
+
+### Sideload
+
+The `.ipa` is unsigned, so sign it with your own identity:
+
+- **Sideloadly / AltStore / SideStore** — drag the `.ipa` in, use a free Apple ID (re-sign every
+  7 days) or a paid one (1 year).
+- **Xcode** — open `TVRemote.xcodeproj`, set your team, run on the device.
+- **TrollStore** (iOS 14.0–16.6.1, where it applies) — no signing at all.
+
+Bundle id `dev.pi.tvremote`. If you change it, also change the keychain tag in
+`TVRemote/ADB/ADBKey.swift` only if you want the TV to treat the phone as a *new* host — the tag,
+not the bundle id, is what identifies this remote to the TV.
+
+## First run
+
+1. **On the TV:** enable network debugging — *Settings ▸ Device ▸ About ▸ tap **Build** five
+   times*, then *Developer options ▸ Network debugging ▸ On*. Note the address under
+   *Settings ▸ Device ▸ Network*.
+2. **In the app:** open the status pill, let it scan, or type the address.
+3. **On the TV:** an *Allow USB debugging?* dialog appears showing **tvremote@ios**. Accept it
+   with the Sony remote and tick *Always allow*.
+
+Step 3 happens once. The phone keeps an RSA-2048 key in the iOS keychain and the TV keeps the
+matching entry in `/data/misc/adb/adb_keys`.
+
+## Layout
+
+```
+TVRemote/
+  ADB/     the transport: wire format, RSA identity, session, sync pulls
+  TV/      what to say to the TV: keys, commands, apps, discovery, controller
+  UI/      five panels over that controller
+  Assets.xcassets, TVRemoteApp.swift
+Support/Info.plist          local-network permission, dark only, no encryption exemption needed
+project.yml                 canonical project definition (XcodeGen)
+scripts/                    build-ipa.sh, make-icon.py
+docs/PROTOCOL.md            adb wire format, pairing, sync, discovery
+```
+
+Design notes worth knowing before editing:
+
+* **`ADBDevice` is an actor** owning one `NWConnection`; every request is a local-stream id with
+  its own continuations and watchdog. There is no shared adb server, so a command can never leak
+  to another device on the LAN — the connection *is* the selector, which is the exact hazard
+  `TV-DRIVING.md` warns about on a PC.
+* **Key presses are queued and paced** (≈120 ms apart, queue capped at 3, excess dropped). The TV
+  is a 1.5 GB 2015 SoC; events sent faster than its input pipeline drains are simply lost, which
+  reads as "the remote lags".
+* **Status refresh is one round trip.** `echo @F; …; echo @W; …; echo @P; …` in a single shell
+  command, because each `dumpsys` call costs about a second over Wi-Fi.
+* **Nothing retries.** If the TV went to sleep, the honest answer is an error in the log, not a
+  command silently replayed a second later.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| "Approve on the TV" never resolves | The dialog is behind the current app — press Home on the Sony remote |
+| "The TV refused this key" | Approval was declined three times; reconnect and accept the dialog |
+| "This iPhone is not on Wi-Fi" | Scanning needs a Wi-Fi `en0` address; cellular-only cannot reach the TV |
+| Keys work, screenshots time out | `screencap` on this SoC takes 2–4 s; it is slower than the 30 s guard only if the TV is asleep |
+| Plex fails to load posters | The TV clock reset after a power cut — use *Plex ▸ Maintenance ▸ Re-sync the TV clock* |
+| TV unreachable after a router reboot | The address moved; scan again, or reserve a DHCP lease for MAC `18:4f:32:9b:5b:df` |
+
+## Roadmap
+
+- IRCC / `X-Auth-PSK` power control, for when the TV is off the network entirely.
+- Wake-on-LAN with a magic packet (documented as unreliable on this model from deep standby).
+- Saved macros over the console (`home; sleep 1; monkey -p com.netflix.ninja …`).

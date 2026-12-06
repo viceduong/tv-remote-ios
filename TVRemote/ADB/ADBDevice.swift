@@ -1,0 +1,463 @@
+//
+//  ADBDevice.swift
+//  TVRemote
+//
+//  A single adb-over-TCP session with the TV. This is the piece that does not exist on
+//  iOS, so it is implemented from the wire up:
+//
+//      NWConnection ──► frame decoder ──► session state
+//      AUTH (RSA)   ──► shell:<cmd>   ──► sync: (file pull)
+//
+//  Note the one behavioural difference from `adb` on a PC: there is no shared adb server
+//  here, so a command can never leak to another device on the LAN — the connection *is*
+//  the selector.
+//
+
+import Foundation
+import Network
+
+/// Reported while the session is being established, so the UI can say what it is waiting for.
+enum ADBConnectionStage: Sendable, Equatable {
+    case openingSocket
+    case handshaking
+    case awaitingApprovalOnTV
+    case connected
+}
+
+actor ADBDevice {
+    let host: String
+    private let connection: NWConnection
+    private let key: ADBKey
+    /// Called once if the session dies on its own (TV sleeps, Wi-Fi drops, adbd restarts),
+    /// so the UI can stop pretending it is still connected.
+    private let onClose: (@Sendable (ADBError) -> Void)?
+
+    private var buffer = Data()
+    private var nextLocalID: UInt32 = 1
+    private var requests: [UInt32: ServiceRequest] = [:]
+    private var readTask: Task<Void, Never>?
+    private var isClosed = false
+
+    /// `device::ro.product.model=…;ro.product.name=…;` — as sent by adbd in CNXN.
+    private(set) var banner = ""
+
+    private init(connection: NWConnection, key: ADBKey, host: String,
+                 onClose: (@Sendable (ADBError) -> Void)?) {
+        self.connection = connection
+        self.key = key
+        self.host = host
+        self.onClose = onClose
+    }
+
+    // MARK: - Establishing a session
+
+    static func connect(
+        host: String,
+        port: UInt16 = 5555,
+        key: ADBKey,
+        onStage: @escaping @Sendable (ADBConnectionStage) -> Void = { _ in },
+        onClose: (@Sendable (ADBError) -> Void)? = nil
+    ) async throws -> ADBDevice {
+        onStage(.openingSocket)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true          // key presses are tiny frames; Nagle would add ~40 ms each
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            throw ADBError.connectFailed("invalid port \(port)")
+        }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: parameters)
+
+        let killer = Task {
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            connection.cancel()
+        }
+        do {
+            try await waitForReady(connection)
+        } catch {
+            killer.cancel()
+            throw error
+        }
+        killer.cancel()
+
+        let device = ADBDevice(connection: connection, key: key, host: host, onClose: onClose)
+        try await device.handshake(onStage: onStage)
+        return device
+    }
+
+    private func handshake(onStage: @escaping @Sendable (ADBConnectionStage) -> Void) async throws {
+        onStage(.handshaking)
+        try await send(ADBMessage(command: .connect,
+                                  arg0: ADBMessage.version,
+                                  arg1: ADBMessage.maxPayload,
+                                  payload: .adbString("host::")))
+
+        var signed = false
+        var publicKeyAttempts = 0
+        while true {
+            let message: ADBMessage
+            do {
+                // After the public key is sent the TV shows a dialog and waits for a human,
+                // so the second read needs a much longer grace period.
+                message = try await readMessage(timeout: publicKeyAttempts == 0 ? 10 : 90)
+            } catch {
+                throw ADBError.timeout(publicKeyAttempts == 0
+                                       ? "the TV did not answer the connection request"
+                                       : "waiting for approval on the TV")
+            }
+
+            switch message.command {
+            case .connect:
+                banner = String(decoding: message.payload, as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+                onStage(.connected)
+                readTask = Task { await self.readLoop() }
+                return
+
+            case .auth where message.arg0 == ADBAuthType.token.rawValue:
+                if !signed {
+                    // First challenge: prove we hold a key. If the TV already knows this key
+                    // the next message is CNXN.
+                    try await send(ADBMessage(command: .auth,
+                                              arg0: ADBAuthType.signature.rawValue,
+                                              payload: try key.sign(message.payload)))
+                    signed = true
+                } else {
+                    // Unknown key: hand over the public key and let the TV prompt.
+                    guard publicKeyAttempts < 3 else { throw ADBError.authenticationRejected }
+                    publicKeyAttempts += 1
+                    onStage(.awaitingApprovalOnTV)
+                    try await send(ADBMessage(command: .auth,
+                                              arg0: ADBAuthType.rsaPublicKey.rawValue,
+                                              payload: Data(try key.androidPublicKey().utf8)))
+                }
+
+            case .close:
+                throw ADBError.authenticationRejected
+
+            default:
+                throw ADBError.protocolViolation(
+                    "unexpected \(message.command) during the handshake")
+            }
+        }
+    }
+
+    private static func waitForReady(_ connection: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let gate = SingleResume(continuation)
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    connection.stateUpdateHandler = nil
+                    gate.resume(.success(()))
+                case .failed(let error):
+                    gate.resume(.failure(ADBError.connectFailed(error.localizedDescription)))
+                case .cancelled:
+                    gate.resume(.failure(ADBError.connectFailed(
+                        "no route to the TV (check the IP and that network debugging is on)")))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: .global(qos: .userInitiated))
+        }
+    }
+
+    // MARK: - Services
+
+    /// Runs `service` to completion and returns everything the device streamed on it.
+    ///
+    /// Completion is either the device closing the stream (shell) or `isComplete` matching the
+    /// accumulated bytes (sync, which stays open until the host closes it).
+    private func run(
+        service: String,
+        body: ((UInt32) -> Data)? = nil,
+        isComplete: ((Data) -> Bool)? = nil,
+        timeout: TimeInterval
+    ) async throws -> Data {
+        guard !isClosed else { throw ADBError.notConnected }
+
+        let localID = nextLocalID
+        nextLocalID &+= 1
+        let request = ServiceRequest(localID: localID, isComplete: isComplete)
+        requests[localID] = request
+
+        try await send(ADBMessage(command: .open,
+                                  arg0: localID,
+                                  arg1: 0,
+                                  payload: .adbString(service)))
+
+        let watchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            if Task.isCancelled { return }
+            await self?.expire(localID)
+        }
+        defer { watchdog.cancel() }
+
+        do {
+            try await request.waitReady()
+            if let body {
+                try await send(ADBMessage(command: .write,
+                                          arg0: localID,
+                                          arg1: request.remoteID,
+                                          payload: body(request.remoteID)))
+            }
+            return try await request.waitForResult()
+        } catch {
+            requests[localID] = nil
+            request.resolve(.failure(error))
+            await sendClose(local: localID, remote: request.remoteID)
+            throw error
+        }
+    }
+
+    /// `shell:<command>` on the classic (v1) shell service. The command travels in the OPEN
+    /// payload, so no write window is needed: safe for an old adbd and for a slow TV.
+    func shell(_ command: String, timeout: TimeInterval = 30) async throws -> String {
+        let data = try await run(service: "shell:\(command)", timeout: timeout)
+        return String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+    }
+
+    /// Pulls a file with the `sync:` service. Binary-safe; the shell service is not, because it
+    /// runs through a pty that rewrites line endings and would corrupt a PNG.
+    func pull(_ path: String, timeout: TimeInterval = 30) async throws -> Data {
+        let scanner = ADBSync.Scanner()
+        let stream = try await run(service: "sync:",
+                                   body: { _ in ADBSync.pullRequest(path) },
+                                   isComplete: scanner.isTerminated,
+                                   timeout: timeout)
+        return try ADBSync.decode(stream)
+    }
+
+    /// Screen grab, mirroring the TV-DRIVING.md recipe (`screencap` then pull).
+    /// `/data/local/tmp` is the one directory the adbd shell user always owns.
+    func screenshot(path: String = "/data/local/tmp/tvremote-screen.png",
+                    timeout: TimeInterval = 30) async throws -> Data {
+        _ = try await shell("screencap -p \(path)", timeout: timeout)
+        let png = try await pull(path, timeout: timeout)
+        _ = try? await shell("rm -f \(path)")
+        return png
+    }
+
+    func close() async {
+        guard !isClosed else { return }
+        isClosed = true
+        readTask?.cancel()
+        readTask = nil
+        connection.cancel()
+        let pending = requests
+        requests.removeAll()
+        for request in pending.values { request.resolve(.failure(ADBError.notConnected)) }
+    }
+
+    // MARK: - Message plumbing
+
+    private func readLoop() async {
+        do {
+            while !isClosed {
+                let header = try await readBytes(ADBMessage.headerSize)
+                let length = Int(header.uint32LE(at: 12))
+                guard length <= 1 << 20 else {
+                    throw ADBError.protocolViolation("payload of \(length) bytes")
+                }
+                let payload = length > 0 ? try await readBytes(length) : Data()
+                try await route(try ADBMessage.decode(header: header, payload: payload))
+            }
+        } catch {
+            guard !isClosed else { return }
+            await fail(error)
+        }
+    }
+
+    private func route(_ message: ADBMessage) async throws {
+        switch message.command {
+        case .okay:
+            requests[message.arg0]?.markReady(remoteID: message.arg1)
+
+        case .write:
+            guard let request = requests[message.arg0] else {
+                await sendClose(local: message.arg0, remote: message.arg1)
+                return
+            }
+            request.append(message.payload)
+            // Acknowledge every WRTE or the device stops after its first window.
+            try await send(ADBMessage(command: .okay,
+                                      arg0: message.arg0,
+                                      arg1: message.arg1))
+            if let isComplete = request.isComplete, isComplete(request.buffer) {
+                await finish(request.localID, with: .success(request.buffer))
+            }
+
+        case .close:
+            if let request = requests[message.arg0] {
+                await finish(request.localID, with: .success(request.buffer))
+            }
+
+        case .auth:
+            throw ADBError.authenticationRejected
+
+        default:
+            break   // CNXN/SYNC/STLS are meaningless once the session is up
+        }
+    }
+
+    private func finish(_ localID: UInt32, with result: Result<Data, Error>) async {
+        guard let request = requests.removeValue(forKey: localID) else { return }
+        request.resolve(result)
+        await sendClose(local: localID, remote: request.remoteID)
+    }
+
+    private func expire(_ localID: UInt32) async {
+        guard requests[localID] != nil else { return }
+        await finish(localID, with: .failure(ADBError.timeout("the TV stopped streaming")))
+    }
+
+    private func fail(_ error: Error) async {
+        isClosed = true
+        readTask = nil
+        connection.cancel()
+        let pending = requests
+        requests.removeAll()
+        for request in pending.values { request.resolve(.failure(error)) }
+        onClose?((error as? ADBError) ?? .io(error.localizedDescription))
+    }
+
+    private func sendClose(local: UInt32, remote: UInt32) async {
+        guard remote != 0, !isClosed else { return }
+        try? await send(ADBMessage(command: .close, arg0: local, arg1: remote))
+    }
+
+    private func send(_ message: ADBMessage) async throws {
+        let data = message.encoded()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: ADBError.io(error.localizedDescription))
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+    }
+
+    private func readBytes(_ count: Int) async throws -> Data {
+        while buffer.count < count {
+            let chunk = try await receiveChunk()
+            guard !chunk.isEmpty else { throw ADBError.io("the TV closed the connection") }
+            buffer.append(chunk)
+        }
+        let slice = Data(buffer.prefix(count))
+        buffer.removeFirst(count)
+        return slice
+    }
+
+    private func readMessage(timeout: TimeInterval) async throws -> ADBMessage {
+        let header = try await readBytesWithTimeout(ADBMessage.headerSize, timeout: timeout)
+        let length = Int(header.uint32LE(at: 12))
+        guard length <= 1 << 20 else {
+            throw ADBError.protocolViolation("payload of \(length) bytes")
+        }
+        let payload = length > 0
+            ? try await readBytesWithTimeout(length, timeout: timeout)
+            : Data()
+        return try ADBMessage.decode(header: header, payload: payload)
+    }
+
+    /// The handshake is the only place a silent TV must be detected, so the watchdog lives here
+    /// rather than on every read: cancelling the connection makes the pending receive fail.
+    private func readBytesWithTimeout(_ count: Int, timeout: TimeInterval) async throws -> Data {
+        let connection = self.connection
+        let watchdog = Task {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            connection.cancel()
+        }
+        defer { watchdog.cancel() }
+        return try await readBytes(count)
+    }
+
+    private func receiveChunk() async throws -> Data {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+                if let error {
+                    continuation.resume(throwing: ADBError.io(error.localizedDescription))
+                } else if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
+                } else if isComplete {
+                    continuation.resume(returning: Data())
+                } else {
+                    continuation.resume(returning: Data())
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Supporting types
+
+/// One in-flight service (a shell command, a file pull) and its output so far.
+private final class ServiceRequest {
+    let localID: UInt32
+    let isComplete: ((Data) -> Bool)?
+    private(set) var remoteID: UInt32 = 0
+    private(set) var buffer = Data()
+
+    private var readyWaiter: CheckedContinuation<Void, Error>?
+    private var resultWaiter: CheckedContinuation<Data, Error>?
+    private var result: Result<Data, Error>?
+
+    init(localID: UInt32, isComplete: ((Data) -> Bool)?) {
+        self.localID = localID
+        self.isComplete = isComplete
+    }
+
+    func append(_ data: Data) {
+        buffer.append(data)
+    }
+
+    func markReady(remoteID: UInt32) {
+        self.remoteID = remoteID
+        readyWaiter?.resume()
+        readyWaiter = nil
+    }
+
+    func waitReady() async throws {
+        guard remoteID == 0 else { return }
+        try await withCheckedThrowingContinuation { readyWaiter = $0 }
+    }
+
+    func waitForResult() async throws -> Data {
+        if let result { return try result.get() }
+        return try await withCheckedThrowingContinuation { resultWaiter = $0 }
+    }
+
+    func resolve(_ outcome: Result<Data, Error>) {
+        guard result == nil else { return }
+        result = outcome
+        if case .failure(let error) = outcome, let waiter = readyWaiter {
+            readyWaiter = nil
+            waiter.resume(throwing: error)
+        }
+        resultWaiter?.resume(with: outcome)
+        resultWaiter = nil
+    }
+}
+
+/// Guards a continuation that may be resumed from several NWConnection states.
+private final class SingleResume<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+
+    init(_ continuation: CheckedContinuation<Value, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ result: Result<Value, Error>) {
+        lock.lock()
+        let waiter = continuation
+        continuation = nil
+        lock.unlock()
+        waiter?.resume(with: result)
+    }
+}

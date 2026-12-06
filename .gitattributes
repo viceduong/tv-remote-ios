@@ -1,0 +1,7 @@
+# Normalise to LF in the repository. This repo is edited on Windows and built on macOS, and a
+# shell script stored with CRLF line endings fails there with "bad interpreter: /usr/bin/env:
+# bash\r" — a failure that looks like a broken script rather than a line-ending problem.
+* text=auto eol=lf
+
+*.png binary
+*.ipa binary
