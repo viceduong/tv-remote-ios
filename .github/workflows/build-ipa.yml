@@ -114,7 +114,7 @@ jobs:
       # The whole point of the app is that it installs on an iPhone stuck on 15.6.1, and the
       # deployment target can drift silently (a dependency, a stray setting). This turns that
       # into a build failure instead of an install failure on the phone.
-      - name: Verify the minimum iOS version
+      - name: Verify the built Info.plist
         run: |
           set -euo pipefail
           APP=build/Build/Products/Release-iphoneos/TVRemote.app
@@ -122,6 +122,15 @@ jobs:
           MIN=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
           echo "MinimumOSVersion=$MIN"
           test "$MIN" = "15.0"
+
+          # An empty NSBonjourServices is a deny-all allow-list, and a missing
+          # NSLocalNetworkUsageDescription gets the permission alert rejected by App Review
+          # and leaves the user with a dialog that explains nothing. Both make discovery fail
+          # in a way that looks exactly like an off TV, so the built bundle is checked.
+          SERVICES=$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$APP/Info.plist")
+          echo "NSBonjourServices=$SERVICES"
+          echo "$SERVICES" | grep -q '_googlecast._tcp'
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$APP/Info.plist")"
 
       - name: Package .ipa
         run: |

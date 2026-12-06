@@ -2,13 +2,15 @@
 //  ConnectSheet.swift
 //  TVRemote
 //
-//  Where the TV is chosen. The address is DHCP, so there are two ways in: type what the TV
-//  reports under Settings ▸ Device ▸ Network, or sweep the /24 for anything that answers
-//  like adb. The sweep never prompts the TV — the approval dialog only appears once a public
-//  key has been sent, which only a real connect does.
+//  Where the TV is chosen. The address is DHCP, so there are three ways in: type what the TV
+//  reports under Settings ▸ Device ▸ Network, probe one address to find out exactly what is
+//  wrong with it, or let discovery find it (Bonjour first, then a /24 sweep). Nothing here
+//  prompts the TV — the approval dialog only appears once a public key has been sent, which
+//  only a real connect does.
 //
 
 import SwiftUI
+import UIKit
 
 struct ConnectSheet: View {
     @ObservedObject var controller: TVRemoteController
@@ -24,6 +26,7 @@ struct ConnectSheet: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
                     addressCard
+                    if let block = controller.scanBlock { permissionCard(block) }
                     scanCard
                     if !controller.discovered.isEmpty { resultsCard }
                     hintCard
@@ -70,6 +73,27 @@ struct ConnectSheet: View {
                             .fill(Color.black.opacity(0.30)))
 
                     Button {
+                        Haptics.tap()
+                        Task { await controller.testAddress(address) }
+                    } label: {
+                        Group {
+                            if controller.isProbing {
+                                ProgressView().controlSize(.small).tint(.white)
+                            } else {
+                                Image(systemName: "stethoscope")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: 46, height: 46)
+                        .background(Circle().fill(Theme.surface))
+                        .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                    }
+                    .buttonStyle(PressableStyle())
+                    .disabled(controller.isProbing)
+                    .accessibilityLabel("Test address")
+
+                    Button {
                         Haptics.firm()
                         connect()
                     } label: {
@@ -84,12 +108,39 @@ struct ConnectSheet: View {
                     .accessibilityLabel("Connect")
                 }
 
+                if let report = controller.probeReport {
+                    Text(report)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if controller.isConnected {
                     ActionButton(title: "Disconnect", symbol: "wifi.slash", tint: Theme.surface) {
                         Task { @MainActor in
                             await controller.disconnect()
                             dismiss()
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shown only when discovery gave up for a reason the user has to fix. iOS never tells an
+    /// app that its local-network access was refused, so the app has to say it for it.
+    private func permissionCard(_ block: TVDiscoveryBlock) -> some View {
+        SectionCard("Blocked") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(block.message)
+                    .font(.caption)
+                    .foregroundStyle(Theme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                if block == .localNetworkDenied {
+                    ActionButton(title: "Open Settings", symbol: "gearshape", tint: Theme.surface) {
+                        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                        UIApplication.shared.open(url)
                     }
                 }
             }
@@ -128,9 +179,18 @@ struct ConnectSheet: View {
                 }
                 .buttonStyle(PressableStyle())
 
-                Text("Probes 254 addresses on port \(String(TVDiscovery.adbPort)) — about ten seconds.")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.secondaryText)
+                if let progress = controller.scanProgress {
+                    Text(progress)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryText)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Asks the TV to introduce itself, then probes 254 addresses on port "
+                         + "\(String(TVDiscovery.adbPort)).")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryText)
+                }
             }
         }
     }

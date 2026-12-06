@@ -16,7 +16,10 @@ iPhone ── TCP 5555 ── BRAVIA KD-49X8000C (Android TV 7.0)
 - Live status: foreground app, power state, playback state — one `adb shell` round trip
 - Screenshot of what is on screen
 - Keyboard entry (`input text`), because searching a library with a D-pad is miserable
-- Network scan for the TV, since its address is DHCP and has already moved twice
+- Network scan for the TV (Bonjour first, then a /24 sweep on port 5555), since its address
+  is DHCP and has already moved twice
+- Tells you *why* a scan came up empty — permission withheld, port closed, no route, nothing
+  there — instead of the same "nothing found" for all four
 - Raw `adb shell` console for everything without a button
 
 Protocol details, including the adb wire format and the 524-byte Android public key blob, are
@@ -84,7 +87,9 @@ not the bundle id, is what identifies this remote to the TV.
 1. **On the TV:** enable network debugging — *Settings ▸ Device ▸ About ▸ tap **Build** five
    times*, then *Developer options ▸ Network debugging ▸ On*. Note the address under
    *Settings ▸ Device ▸ Network*.
-2. **In the app:** open the status pill, let it scan, or type the address.
+2. **In the app:** open the status pill, let it scan, or type the address. iOS will ask for
+   **Local Network** access the first time — allow it. Denying it does not fail loudly: every
+   connection simply never connects, so the scan reports an empty network forever.
 3. **On the TV:** an *Allow USB debugging?* dialog appears showing **tvremote@ios**. Accept it
    with the Sony remote and tick *Always allow*.
 
@@ -129,6 +134,8 @@ Design notes worth knowing before editing:
 | Keys work, screenshots time out | `screencap` on this SoC takes 2–4 s; it is slower than the 30 s guard only if the TV is asleep |
 | Plex fails to load posters | The TV clock reset after a power cut — use *Plex ▸ Maintenance ▸ Re-sync the TV clock* |
 | TV unreachable after a router reboot | The address moved; scan again, or reserve a DHCP lease for MAC `18:4f:32:9b:5b:df` |
+| Scan finds nothing at all | Check *Settings ▸ TV Remote ▸ Local Network*. iOS withholds every connection until this is on, and a past "Don't Allow" is silent and permanent |
+| Scan reports "host(s) up with port 5555 closed" | The TV is reachable but network debugging is off, or it is in standby — wake it and re-check *Developer options ▸ Network debugging* |
 
 ## Roadmap
 
