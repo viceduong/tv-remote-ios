@@ -52,6 +52,20 @@ Without a Mac, push to GitHub and take the artifact from the **build-ipa** workf
 (*Actions ▸ build-ipa ▸ TVRemote-ipa*). That workflow installs XcodeGen and builds with
 `CODE_SIGNING_ALLOWED=NO`, so it needs no certificates.
 
+`scripts/fetch-ipa.py` does that download for you — it follows the newest run to completion,
+then pulls the artifact and unpacks `TVRemote.ipa`:
+
+```bash
+python scripts/fetch-ipa.py                       # newest run on main → dist/TVRemote.ipa
+python scripts/fetch-ipa.py --run 47636464442      # a specific run
+python scripts/fetch-ipa.py --no-watch --branch main
+```
+
+It authenticates with the token git already stores for `github.com` (the one `git push` uses),
+so there is no second secret to manage, and it only needs `repo` scope. Note that the artifact
+endpoint redirects to signed blob storage, and forwarding the API token across that redirect
+earns a `401` — hence the hand-rolled redirect handling inside the script.
+
 ### Sideload
 
 The `.ipa` is unsigned, so sign it with your own identity:
@@ -87,7 +101,7 @@ TVRemote/
   Assets.xcassets, TVRemoteApp.swift
 Support/Info.plist          local-network permission, dark only, no encryption exemption needed
 project.yml                 canonical project definition (XcodeGen)
-scripts/                    build-ipa.sh, make-icon.py
+scripts/                    build-ipa.sh, fetch-ipa.py, make-icon.py
 docs/PROTOCOL.md            adb wire format, pairing, sync, discovery
 ```
 

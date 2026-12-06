@@ -16,3 +16,6 @@ xcuserdata/
 
 # macOS
 .DS_Store
+
+# CI artifacts fetched with scripts/fetch-ipa.py into dist/
+dist/
