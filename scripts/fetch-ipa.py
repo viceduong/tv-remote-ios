@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Fetch the unsigned .ipa that CI built, without installing the GitHub CLI.
 
-    ./scripts/fetch-ipa.py                 # newest build-ipa run on origin/main
+    ./scripts/fetch-ipa.py                 # the run for HEAD on origin/main
     ./scripts/fetch-ipa.py --run 47636464442
-    ./scripts/fetch-ipa.py --branch main --out dist/TVRemote.ipa
+    ./scripts/fetch-ipa.py --sha b94f8af --branch main --out dist/TVRemote.ipa
 
-Watches the run to completion, then downloads the `TVRemote-ipa` artifact and extracts
-`TVRemote.ipa` from it. Exits non-zero if the run failed or the artifact is missing.
+Waits for the run, follows it to completion, then downloads the `TVRemote-ipa` artifact and
+extracts `TVRemote.ipa` from it. Exits non-zero if the run failed or the artifact is missing.
+
+The run is pinned to a commit (HEAD unless `--sha` says otherwise) rather than taking the
+newest. GitHub needs a few seconds to create a run for a push, so "newest run on the branch"
+right after `git push` is routinely the *previous* commit's run: it succeeds, downloads
+cleanly, and ships a build of code that was never pushed.
 
 The token comes from git's credential helper, the same one `git push` uses, so there is no
-second place to keep a secret. Only `repo` scope is needed â€” no `workflow` scope, because
+second place to keep a secret. Only `repo` scope is needed -- no `workflow` scope, because
 this never triggers a run, only reads one.
 """
 
@@ -27,6 +32,8 @@ import zipfile
 from pathlib import Path
 
 POLL_SECONDS = 20
+FIND_POLL_SECONDS = 10
+FIND_TIMEOUT_MINUTES = 3
 DEFAULT_TIMEOUT_MINUTES = 45
 ARTIFACT = "TVRemote-ipa"
 
@@ -48,7 +55,7 @@ def github_token() -> str:
     for line in result.stdout.splitlines():
         if line.startswith("password="):
             return line[len("password="):]
-    die("no github.com credential found â€” run `git push` once to store one")
+    die("no github.com credential found -- run `git push` once to store one")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -92,7 +99,7 @@ class GitHub:
         """The API answers with a 302 to signed blob storage.
 
         urllib would follow it and forward our Authorization header, which the blob host
-        rejects with a 401 â€” so the redirect is handled by hand and fetched unsigned.
+        rejects with a 401 -- so the redirect is handled by hand and fetched unsigned.
         """
 
         try:
@@ -109,12 +116,46 @@ class GitHub:
             destination.write_bytes(response.read())
 
 
-def newest_run_id(api: GitHub, branch: str) -> int:
-    payload = api.get(f"/actions/runs?branch={branch}&per_page=10")
-    for run in payload["workflow_runs"]:
-        if run["name"].startswith("build-ipa"):
-            return run["id"]
-    die(f"no build-ipa run found on branch {branch} â€” has it been pushed?")
+def head_sha() -> str | None:
+    """The commit this checkout is on, or None outside a repository."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def same_commit(left: str, right: str) -> bool:
+    """Compare commits, tolerating an abbreviated sha on either side."""
+    shorter = min(len(left), len(right))
+    return shorter >= 7 and left[:shorter] == right[:shorter]
+
+
+def find_run(api: GitHub, branch: str, sha: str | None) -> dict:
+    """The build-ipa run for `sha`, waiting for GitHub to create it if it is not there yet.
+
+    With no sha, the newest run wins -- which is only safe when nothing was just pushed.
+    """
+    deadline = time.time() + FIND_TIMEOUT_MINUTES * 60
+    while True:
+        runs = [
+            run
+            for run in api.get(f"/actions/runs?branch={branch}&per_page=20")["workflow_runs"]
+            if run["name"].startswith("build-ipa")
+        ]
+        if sha is None:
+            if runs:
+                return runs[0]
+            die(f"no build-ipa run found on branch {branch} -- has it been pushed?")
+        for run in runs:
+            if same_commit(run["head_sha"], sha):
+                return run
+        if time.time() >= deadline:
+            die(f"no build-ipa run for {sha[:7]} on {branch} -- was that commit pushed?")
+        print(f"waiting for CI to pick up {sha[:7]}")
+        time.sleep(FIND_POLL_SECONDS)
 
 
 def watch(api: GitHub, run_id: int, timeout_minutes: int) -> str:
@@ -149,24 +190,30 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=os.environ.get("REPO", "viceduong/tv-remote-ios"))
     parser.add_argument("--branch", default="main")
-    parser.add_argument("--run", type=int, help="run id; default is the newest on the branch")
+    parser.add_argument("--run", type=int, help="run id; default is the one for --sha")
+    parser.add_argument("--sha", help="commit to fetch the run for; default is HEAD")
     parser.add_argument("--out", type=Path, default=Path("dist/TVRemote.ipa"))
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_MINUTES, metavar="MINUTES")
     parser.add_argument("--no-watch", action="store_true", help="fail fast if the run is unfinished")
     args = parser.parse_args()
 
     api = GitHub(args.repo, github_token())
-    run_id = args.run or newest_run_id(api, args.branch)
-    print(f"run {run_id} on {args.repo}")
+    sha = args.sha or head_sha()
+    run = api.get(f"/actions/runs/{args.run}") if args.run else find_run(api, args.branch, sha)
+    run_id = run["id"]
 
-    conclusion = api.get(f"/actions/runs/{run_id}")["conclusion"]
+    print(f"run {run_id} on {args.repo} at {run['head_sha'][:7]}")
+    if sha and not same_commit(run["head_sha"], sha):
+        print(f"warning: this run built {run['head_sha'][:7]}, not {sha[:7]}", file=sys.stderr)
+
+    conclusion = run["conclusion"]
     if args.no_watch:
         if conclusion != "success":
             die(f"run is {conclusion or 'still running'}; drop --no-watch to wait for it")
     else:
         conclusion = watch(api, run_id, args.timeout)
     if conclusion != "success":
-        die(f"the build job finished as {conclusion} â€” the artifact is not worth shipping")
+        die(f"the build job finished as {conclusion} -- the artifact is not worth shipping")
 
     artifacts = api.get(f"/actions/runs/{run_id}/artifacts")["artifacts"]
     artifact = next((a for a in artifacts if a["name"] == ARTIFACT), None)

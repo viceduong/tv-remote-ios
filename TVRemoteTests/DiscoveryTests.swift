@@ -96,8 +96,10 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(tally.denied, 1)
         XCTAssertEqual(tally.unroutable, 1)
         XCTAssertEqual(tally.timedOut, 1)
-        // A host that answered at all counts as reachable, a silent one does not.
-        XCTAssertEqual(tally.reachableButClosed, 3)
+        // Every outcome must land in exactly one bucket, or the summary under-reports what the
+        // scan actually did: the buckets plus the one device found have to add up to `checked`.
+        XCTAssertEqual(tally.refused + tally.notADB + tally.denied + tally.unroutable
+                       + tally.timedOut + 1, tally.checked)
     }
 
     func testTallyMergeIsAdditive() {
@@ -165,7 +167,8 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertTrue(text.contains("Local Network"), text)
     }
 
-    func testSummaryWithNoSubnetStillReads() {        var summary = ScanSummary()
+    func testSummaryWithNoSubnetStillReads() {
+        var summary = ScanSummary()
         summary.subnet = nil
         XCTAssertTrue(summary.describe().contains("the network"), summary.describe())
     }
@@ -207,31 +210,32 @@ final class DiscoveryTests: XCTestCase {
 
     // MARK: - Service declarations
 
-    /// The app bundle, when the test host is the app. `nil` for an un-hosted test bundle, in
-    /// which case the check below is skipped rather than failed — the CI job asserts the same
-    /// thing against the built .app with PlistBuddy, which is the authoritative check.
-    private var appInfo: [String: Any]? {
+    /// The app bundle's two declarations, when the test host is the app. `nil` for an
+    /// un-hosted test bundle, in which case the check below is skipped rather than failed --
+    /// the CI job asserts the same thing against the built .app with PlistBuddy, which is the
+    /// authoritative check.
+    private var appDeclaration: (services: [String], description: String)? {
         for bundle in [Bundle(for: TVRemoteController.self), Bundle.main] {
             guard let services = bundle.object(forInfoDictionaryKey: "NSBonjourServices") as? [String]
             else { continue }
-            return ["services": services,
-                    "description": bundle.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription")
-                        as? String ?? ""]
+            let description = bundle.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription")
+                as? String ?? ""
+            return (services, description)
         }
         return nil
     }
 
     func testBrowsedServiceTypesAreDeclaredInInfoPlist() throws {
         // iOS refuses to browse a type missing from NSBonjourServices, and treats an empty
-        // array as a deny-all list — a failure that looks exactly like an empty network.
-        guard let info = appInfo, let declared = info["services"] as? [String] else {
+        // array as a deny-all list -- a failure that looks exactly like an empty network.
+        guard let declared = appDeclaration else {
             throw XCTSkip("app Info.plist not reachable from this test bundle")
         }
-        XCTAssertFalse(declared.isEmpty, "an empty NSBonjourServices denies every browse type")
+        XCTAssertFalse(declared.services.isEmpty, "an empty NSBonjourServices denies every browse type")
         for type in TVDiscovery.serviceTypes {
-            XCTAssertTrue(declared.contains(type), "\(type) is browsed but not declared")
+            XCTAssertTrue(declared.services.contains(type), "\(type) is browsed but not declared")
         }
-        XCTAssertFalse((info["description"] as? String ?? "").isEmpty,
+        XCTAssertFalse(declared.description.isEmpty,
                        "NSLocalNetworkUsageDescription is required or the alert has no text")
     }
 }

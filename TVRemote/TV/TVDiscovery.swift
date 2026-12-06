@@ -157,7 +157,8 @@ struct ScanSummary: Sendable, Equatable {
         if services > 0 { text += ", \(services) Bonjour hit(s)" }
 
         if tally.denied > 0 {
-            return text + " — iOS is withholding local-network access"
+            return text + " — Local Network permission is off, so nothing could connect."
+                + " Turn it on in Settings ▸ TV Remote ▸ Local Network"
         }
         if tally.allUnroutable {
             return text + (access == .unknown
