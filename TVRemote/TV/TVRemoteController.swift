@@ -67,7 +67,15 @@ final class TVRemoteController: ObservableObject {
         didSet { UserDefaults.standard.set(host, forKey: Self.hostKey) }
     }
 
+    /// The TV's MAC address, for waking it over the network before a scan. Persisted,
+    /// relearned from the TV on every successful connection, and editable in case the
+    /// wrong one is on file.
+    @Published var macAddress: String {
+        didSet { UserDefaults.standard.set(macAddress, forKey: Self.macKey) }
+    }
+
     private static let hostKey = "dev.pi.tvremote.host"
+    private static let macKey = "dev.pi.tvremote.mac"
 
     private var device: ADBDevice?
     private var identity: ADBKey?
@@ -79,6 +87,7 @@ final class TVRemoteController: ObservableObject {
 
     init() {
         host = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
+        macAddress = UserDefaults.standard.string(forKey: Self.macKey) ?? WakeOnLan.firstRunDefault
     }
 
     var isConnected: Bool { status == .connected }
@@ -157,6 +166,7 @@ final class TVRemoteController: ObservableObject {
             model = Self.model(fromBanner: banner)
             record(model.map { "Connected to \($0)" } ?? "Connected", kind: .info)
             await refreshState()
+            await learnMAC()
         } catch {
             status = .failed(message(for: error))
             record(message(for: error), kind: .error)
@@ -292,6 +302,21 @@ final class TVRemoteController: ObservableObject {
         await send(TVCommands.keyEvent(.wake), label: "Wake")
     }
 
+    /// Wake a sleeping TV over the network. Unlike `wake()` this needs no adb session —
+    /// it broadcasts a Wake-on-LAN magic packet to the stored MAC address, so it works
+    /// while the TV is in standby, provided the TV has Remote start enabled.
+    func wakeOverNetwork() {
+        guard let mac = WakeOnLan.parse(macAddress) else {
+            record("No usable wake-up address — enter the TV's MAC address to wake it over the network", kind: .error)
+            return
+        }
+        let sent = WakeOnLan.send(mac: mac, subnetPrefix: TVDiscovery.localSubnetPrefix())
+        record(sent
+               ? "Sent a wake-up packet to \(WakeOnLan.format(mac))"
+               : "Could not send the wake-up packet. Is the phone on the TV's network?",
+               kind: sent ? .info : .error)
+    }
+
     func sleep() async {
         await send(TVCommands.keyEvent(.sleep), label: "Sleep")
     }
@@ -310,6 +335,26 @@ final class TVRemoteController: ObservableObject {
             state = TVCommands.parseState(output)
         } catch {
             fail(error)
+        }
+    }
+
+    /// Remember how to wake this TV. Reads the MAC of the wired (then wireless)
+    /// interface from the TV itself once connected, so the field only needs typing when
+    /// the TV was never connected to. Best-effort: a failure leaves the stored address be.
+    private func learnMAC() async {
+        guard let device, isConnected else { return }
+        for interface in ["eth0", "wlan0"] {
+            guard let output = try? await device.shell("cat /sys/class/net/\(interface)/address") else { continue }
+            let candidates = [output] + output.split(whereSeparator: \.isWhitespace).map(String.init)
+            for candidate in candidates {
+                guard let mac = WakeOnLan.parse(candidate) else { continue }
+                let formatted = WakeOnLan.format(mac)
+                if formatted != macAddress {
+                    macAddress = formatted
+                    record("Wake-up address \(formatted) learned from the TV", kind: .info)
+                }
+                return
+            }
         }
     }
 
@@ -360,6 +405,8 @@ final class TVRemoteController: ObservableObject {
         isScanning = true
         record("Looking for the TV", kind: .info)
         scanTask = Task {
+            await wakeBeforeScan()
+            guard !Task.isCancelled else { isScanning = false; return }
             for await event in TVDiscovery.discover() {
                 switch event {
                 case .note(let text):
@@ -390,6 +437,33 @@ final class TVRemoteController: ObservableObject {
                 host = first.host
             }
         }
+    }
+
+    /// Wake first, then look. A sleeping BRAVIA answers nothing — not Bonjour, not port
+    /// 5555 — so scanning it cold always reads as “not found”. Send the wake packet, then
+    /// poll the last known address until adbd answers (a cold TV takes seconds to come
+    /// up); with no address on file, wait briefly and let discovery find it awake.
+    private func wakeBeforeScan() async {
+        guard let mac = WakeOnLan.parse(macAddress) else { return }
+        scanProgress = "Waking the TV…"
+        record("Waking the TV (\(WakeOnLan.format(mac)))", kind: .info)
+        _ = WakeOnLan.send(mac: mac, subnetPrefix: TVDiscovery.localSubnetPrefix())
+
+        let knownHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if knownHost.isEmpty {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            return
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if Task.isCancelled { return }
+            if case .found = await TVDiscovery.probe(host: knownHost, timeout: 0.8) {
+                record("\(knownHost) is answering", kind: .info)
+                return
+            }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        record("The TV has not answered yet — scanning anyway", kind: .info)
     }
 
     func stopScan() {

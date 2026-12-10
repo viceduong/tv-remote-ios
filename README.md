@@ -18,6 +18,9 @@ iPhone ── TCP 5555 ── BRAVIA KD-49X8000C (Android TV 7.0)
 - Keyboard entry (`input text`), because searching a library with a D-pad is miserable
 - Network scan for the TV (Bonjour first, then a /24 sweep on port 5555), since its address
   is DHCP and has already moved twice
+- Wake-on-LAN: a scan wakes the TV by magic packet first and polls until adbd answers — a
+  sleeping TV answers neither Bonjour nor port 5555. Needs *Remote start* on the TV, and is
+  unreliable from deep standby on this model
 - Tells you *why* a scan came up empty — permission withheld, port closed, no route, nothing
   there — instead of the same "nothing found" for all four
 - Raw `adb shell` console for everything without a button
@@ -86,7 +89,8 @@ not the bundle id, is what identifies this remote to the TV.
 
 1. **On the TV:** enable network debugging — *Settings ▸ Device ▸ About ▸ tap **Build** five
    times*, then *Developer options ▸ Network debugging ▸ On*. Note the address under
-   *Settings ▸ Device ▸ Network*.
+   *Settings ▸ Device ▸ Network*. For wake-before-scan, also turn on *Settings ▸ Network ▸
+   Remote start ▸ On*.
 2. **In the app:** open the status pill, let it scan, or type the address. iOS will ask for
    **Local Network** access the first time — allow it. Denying it does not fail loudly: every
    connection simply never connects, so the scan reports an empty network forever.
@@ -135,10 +139,10 @@ Design notes worth knowing before editing:
 | Plex fails to load posters | The TV clock reset after a power cut — use *Plex ▸ Maintenance ▸ Re-sync the TV clock* |
 | TV unreachable after a router reboot | The address moved; scan again, or reserve a DHCP lease for MAC `18:4f:32:9b:5b:df` |
 | Scan finds nothing at all | Check *Settings ▸ TV Remote ▸ Local Network*. iOS withholds every connection until this is on, and a past "Don't Allow" is silent and permanent |
-| Scan reports "host(s) up with port 5555 closed" | The TV is reachable but network debugging is off, or it is in standby — wake it and re-check *Developer options ▸ Network debugging* |
+| Scan reports "host(s) up with port 5555 closed" | The TV is reachable but network debugging is off — re-check *Developer options ▸ Network debugging* |
+| Scans never find the TV until it is switched on by hand | Wake-on-LAN did not get through: turn on *Settings ▸ Network ▸ Remote start* and check the wake-up (MAC) address in the app. From deep standby this model's NIC often ignores the packet — that part is the TV, not the scan |
 
 ## Roadmap
 
 - IRCC / `X-Auth-PSK` power control, for when the TV is off the network entirely.
-- Wake-on-LAN with a magic packet (documented as unreliable on this model from deep standby).
 - Saved macros over the console (`home; sleep 1; monkey -p com.netflix.ninja …`).

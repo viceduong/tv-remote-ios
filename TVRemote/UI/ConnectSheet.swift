@@ -94,6 +94,21 @@ struct ConnectSheet: View {
                     .accessibilityLabel("Test address")
 
                     Button {
+                        Haptics.tap()
+                        controller.wakeOverNetwork()
+                    } label: {
+                        Image(systemName: "sun.max")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 46, height: 46)
+                            .background(Circle().fill(Theme.surface))
+                            .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+                    }
+                    .buttonStyle(PressableStyle())
+                    .disabled(WakeOnLan.parse(controller.macAddress) == nil)
+                    .accessibilityLabel("Wake TV")
+
+                    Button {
                         Haptics.firm()
                         connect()
                     } label: {
@@ -113,6 +128,24 @@ struct ConnectSheet: View {
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryText)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField("Wake-up address (MAC)", text: $controller.macAddress)
+                        .textFieldStyle(.plain)
+                        .font(.body.monospaced())
+                        .foregroundStyle(.white)
+                        .autocapitalization(.none)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.black.opacity(0.30)))
+                    Text("Scans wake the TV with this address first. Learned automatically "
+                         + "after connecting; Remote start must be on at the TV.")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -186,7 +219,8 @@ struct ConnectSheet: View {
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Asks the TV to introduce itself, then probes 254 addresses on port "
+                    Text("Wakes the TV first if a MAC address is set, asks it to introduce itself, "
+                         + "then probes 254 addresses on port "
                          + "\(String(TVDiscovery.adbPort)).")
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryText)
@@ -245,6 +279,10 @@ struct ConnectSheet: View {
                     .foregroundStyle(Theme.secondaryText)
                 Text("Enable it on the TV first: Settings ▸ Device ▸ About ▸ tap Build five times, "
                      + "then Developer options ▸ Network debugging.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryText)
+                Text("To wake a sleeping TV before scanning, turn on Settings ▸ Network ▸ "
+                     + "Remote start on the TV and set its MAC address above.")
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
             }
