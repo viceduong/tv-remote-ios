@@ -69,10 +69,7 @@ actor ADBDevice {
         }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: parameters)
 
-        let killer = Task {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            connection.cancel()
-        }
+        let killer = after(8) { connection.cancel() }
         do {
             try await waitForReady(connection)
         } catch {
@@ -188,11 +185,7 @@ actor ADBDevice {
                                   arg1: 0,
                                   payload: .adbString(service)))
 
-        let watchdog = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-            if Task.isCancelled { return }
-            await self?.expire(localID)
-        }
+        let watchdog = after(timeout) { [weak self] in await self?.expire(localID) }
         defer { watchdog.cancel() }
 
         do {
@@ -369,10 +362,7 @@ actor ADBDevice {
     /// rather than on every read: cancelling the connection makes the pending receive fail.
     private func readBytesWithTimeout(_ count: Int, timeout: TimeInterval) async throws -> Data {
         let connection = self.connection
-        let watchdog = Task {
-            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-            connection.cancel()
-        }
+        let watchdog = after(timeout) { connection.cancel() }
         defer { watchdog.cancel() }
         return try await readBytes(count)
     }
@@ -391,6 +381,24 @@ actor ADBDevice {
                 }
             }
         }
+    }
+}
+
+/// Runs `perform` only if the deadline genuinely elapses.
+///
+/// `try? await Task.sleep(…)` reads like "wait, then give up", but a cancelled sleep throws and
+/// `try?` discards the throw, so the body runs the *instant* the owner cancels the task. Every
+/// timeout in this file was written that way, which turned "stop waiting, we are done" into
+/// "cancel the socket we are still using" — killing each connection as it became ready.
+func after(_ seconds: TimeInterval,
+                   perform body: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+    Task {
+        do {
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        } catch {
+            return      // the work finished first; the deadline is moot
+        }
+        await body()
     }
 }
 
