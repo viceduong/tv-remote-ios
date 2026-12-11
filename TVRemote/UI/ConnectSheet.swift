@@ -26,6 +26,7 @@ struct ConnectSheet: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
                     addressCard
+                    wakeCard
                     if let block = controller.scanBlock { permissionCard(block) }
                     scanCard
                     if !controller.discovered.isEmpty { resultsCard }
@@ -94,21 +95,6 @@ struct ConnectSheet: View {
                     .accessibilityLabel("Test address")
 
                     Button {
-                        Haptics.tap()
-                        controller.wakeOverNetwork()
-                    } label: {
-                        Image(systemName: "sun.max")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 46, height: 46)
-                            .background(Circle().fill(Theme.surface))
-                            .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 1))
-                    }
-                    .buttonStyle(PressableStyle())
-                    .disabled(WakeOnLan.parse(controller.macAddress) == nil)
-                    .accessibilityLabel("Wake TV")
-
-                    Button {
                         Haptics.firm()
                         connect()
                     } label: {
@@ -131,24 +117,6 @@ struct ConnectSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    TextField("Wake-up address (MAC)", text: $controller.macAddress)
-                        .textFieldStyle(.plain)
-                        .font(.body.monospaced())
-                        .foregroundStyle(.white)
-                        .autocapitalization(.none)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.black.opacity(0.30)))
-                    Text("Scans wake the TV with this address first. Learned automatically "
-                         + "after connecting; Remote start must be on at the TV.")
-                        .font(.caption2)
-                        .foregroundStyle(Theme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
                 if controller.isConnected {
                     ActionButton(title: "Disconnect", symbol: "wifi.slash", tint: Theme.surface) {
                         Task { @MainActor in
@@ -159,6 +127,57 @@ struct ConnectSheet: View {
                 }
             }
         }
+    }
+
+    /// Waking is its own step rather than a side effect of scanning. A TV in standby
+    /// answers nothing, so the useful thing to show is whether the packet went out and
+    /// whether the TV came back — the user then decides to scan.
+    private var wakeCard: some View {
+        SectionCard("Wake the TV") {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("Wake-up address (MAC)", text: $controller.macAddress)
+                    .textFieldStyle(.plain)
+                    .font(.body.monospaced())
+                    .foregroundStyle(.white)
+                    .keyboardType(.asciiCapable)
+                    .autocapitalization(.none)
+                    .autocorrectionDisabled()
+                    .onSubmit { wake() }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black.opacity(0.30)))
+
+                ActionButton(title: controller.isWaking ? "Waking the TV…" : "Wake it now",
+                             symbol: "sun.max",
+                             tint: Theme.surface,
+                             isEnabled: !controller.isWaking && canWake,
+                             isBusy: controller.isWaking) {
+                    wake()
+                }
+
+                if let report = controller.wakeReport {
+                    Text(report)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("A TV in standby answers nothing until it wakes, so wake it first, then scan. "
+                     + "The address is learned automatically after connecting; Remote start must "
+                     + "be on at the TV for this to reach it.")
+                    .font(.caption2)
+                    .foregroundStyle(Theme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var canWake: Bool { WakeOnLan.parse(controller.macAddress) != nil }
+
+    private func wake() {
+        isEditing = false
+        Task { await controller.wakeTV() }
     }
 
     /// Shown only when discovery gave up for a reason the user has to fix. iOS never tells an
@@ -219,8 +238,8 @@ struct ConnectSheet: View {
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Wakes the TV first if a MAC address is set, asks it to introduce itself, "
-                         + "then probes 254 addresses on port "
+                    Text("If the TV is asleep, wake it first — a scan will also try to wake it, "
+                         + "then probe 254 addresses on port "
                          + "\(String(TVDiscovery.adbPort)).")
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryText)

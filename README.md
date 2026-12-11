@@ -18,9 +18,10 @@ iPhone ── TCP 5555 ── BRAVIA KD-49X8000C (Android TV 7.0)
 - Keyboard entry (`input text`), because searching a library with a D-pad is miserable
 - Network scan for the TV (Bonjour first, then a /24 sweep on port 5555), since its address
   is DHCP and has already moved twice
-- Wake-on-LAN: a scan wakes the TV by magic packet first and polls until adbd answers — a
-  sleeping TV answers neither Bonjour nor port 5555. Needs *Remote start* on the TV, and is
-  unreliable from deep standby on this model
+- Wake-on-LAN as its own step: **Wake it now** in the connect sheet broadcasts a magic
+  packet to the TV's MAC and polls until adbd answers, then says whether the TV came back. A
+  scan also wakes the TV, but only when it is not already answering. Needs *Remote start* on
+  the TV, and is unreliable from deep standby on this model
 - Tells you *why* a scan came up empty — permission withheld, port closed, no route, nothing
   there — instead of the same "nothing found" for all four
 - Raw `adb shell` console for everything without a button
@@ -89,9 +90,11 @@ not the bundle id, is what identifies this remote to the TV.
 
 1. **On the TV:** enable network debugging — *Settings ▸ Device ▸ About ▸ tap **Build** five
    times*, then *Developer options ▸ Network debugging ▸ On*. Note the address under
-   *Settings ▸ Device ▸ Network*. For wake-before-scan, also turn on *Settings ▸ Network ▸
-   Remote start ▸ On*.
-2. **In the app:** open the status pill, let it scan, or type the address. iOS will ask for
+   *Settings ▸ Device ▸ Network*. For waking it over the network, also turn on *Settings ▸
+   Network ▸ Remote start ▸ On*, and check the MAC address the app shows under **Wake the
+   TV** — it is learned automatically once you connect.
+2. **In the app:** open the status pill. If the TV is off, press **Wake it now** first, then
+   **Search for the TV**; or type the address straight in once you know it. iOS will ask for
    **Local Network** access the first time — allow it. Denying it does not fail loudly: every
    connection simply never connects, so the scan reports an empty network forever.
 3. **On the TV:** an *Allow USB debugging?* dialog appears showing **tvremote@ios**. Accept it

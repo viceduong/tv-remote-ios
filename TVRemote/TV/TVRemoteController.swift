@@ -60,6 +60,9 @@ final class TVRemoteController: ObservableObject {
     @Published private(set) var isProbing = false
     /// Result of the last manual address probe, worded as advice.
     @Published private(set) var probeReport: String?
+    @Published private(set) var isWaking = false
+    /// What the last manual wake achieved, worded as advice.
+    @Published private(set) var wakeReport: String?
     @Published private(set) var activity: [LogEntry] = []
 
     /// The address last used; persisted so the app reconnects on launch.
@@ -71,7 +74,11 @@ final class TVRemoteController: ObservableObject {
     /// relearned from the TV on every successful connection, and editable in case the
     /// wrong one is on file.
     @Published var macAddress: String {
-        didSet { UserDefaults.standard.set(macAddress, forKey: Self.macKey) }
+        didSet {
+            UserDefaults.standard.set(macAddress, forKey: Self.macKey)
+            // The last wake report described a different address, so it no longer applies.
+            wakeReport = nil
+        }
     }
 
     private static let hostKey = "dev.pi.tvremote.host"
@@ -302,19 +309,58 @@ final class TVRemoteController: ObservableObject {
         await send(TVCommands.keyEvent(.wake), label: "Wake")
     }
 
-    /// Wake a sleeping TV over the network. Unlike `wake()` this needs no adb session —
-    /// it broadcasts a Wake-on-LAN magic packet to the stored MAC address, so it works
-    /// while the TV is in standby, provided the TV has Remote start enabled.
-    func wakeOverNetwork() {
+    /// Wake a sleeping TV over the network, as its own step. Unlike `wake()` this needs
+    /// no adb session — it broadcasts a Wake-on-LAN magic packet to the stored MAC
+    /// address, so it works while the TV is in standby, provided the TV has Remote
+    /// start enabled.
+    ///
+    /// A successful broadcast proves only that the packet left this phone, so the wake
+    /// is not reported as done until the TV answers on the adb port; the polls run
+    /// while the button spins, and the report says what was actually observed.
+    func wakeTV() async {
+        guard !isWaking else { return }
         guard let mac = WakeOnLan.parse(macAddress) else {
+            wakeReport = "Enter the TV's MAC address first — it is on the TV's label or the router's device list."
             record("No usable wake-up address — enter the TV's MAC address to wake it over the network", kind: .error)
             return
         }
-        let sent = WakeOnLan.send(mac: mac, subnetPrefix: TVDiscovery.localSubnetPrefix())
-        record(sent
-               ? "Sent a wake-up packet to \(WakeOnLan.format(mac))"
-               : "Could not send the wake-up packet. Is the phone on the TV's network?",
-               kind: sent ? .info : .error)
+
+        let label = WakeOnLan.format(mac)
+        let knownHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        isWaking = true
+        defer { isWaking = false }
+
+        // No packet is needed for a TV that is already up, and saying so is more useful
+        // than claiming to have woken something that never slept.
+        if await awaitAnswer(at: knownHost, within: 0) {
+            report("\(knownHost) is already awake — no wake packet needed.", kind: .info)
+            return
+        }
+
+        wakeReport = "Waking \(label) — this can take up to ten seconds."
+        guard WakeOnLan.send(mac: mac, subnetPrefix: TVDiscovery.localSubnetPrefix()) else {
+            report("Could not send the wake-up packet. Is the phone on the TV's network?", kind: .error)
+            return
+        }
+        record("Sent a wake-up packet to \(label)", kind: .info)
+
+        guard !knownHost.isEmpty else {
+            // No address to poll, so the packet is the most this phone can observe.
+            report("Wake packet sent. Give the TV a few seconds, then scan.", kind: .info)
+            return
+        }
+
+        if await awaitAnswer(at: knownHost, within: 12) {
+            report("\(knownHost) is answering — ready to scan.", kind: .info)
+        } else {
+            report("No answer from \(knownHost) after 12 s. Check that Remote start is on at the TV, "
+                   + "and that \(label) is its MAC address.", kind: .error)
+        }
+    }
+
+    private func report(_ text: String, kind: LogEntry.Kind) {
+        wakeReport = text
+        record(text, kind: kind)
     }
 
     func sleep() async {
@@ -416,8 +462,9 @@ final class TVRemoteController: ObservableObject {
                     guard !discovered.contains(where: { $0.host == result.host }) else { continue }
                     discovered.append(result)
                     discovered.sort { Self.lastOctet($0.host) < Self.lastOctet($1.host) }
-                    scanProgress = "Found \(result.displayName) at \(result.host)"
-                    record(scanProgress ?? "", kind: .info)
+                    let found = "Found \(result.displayName) at \(result.host)"
+                    scanProgress = found
+                    record(found, kind: .info)
                 case .progress(let checked, let total):
                     scanProgress = "Checked \(checked) of \(total)…"
                 case .blocked(let block):
@@ -439,31 +486,53 @@ final class TVRemoteController: ObservableObject {
         }
     }
 
-    /// Wake first, then look. A sleeping BRAVIA answers nothing — not Bonjour, not port
-    /// 5555 — so scanning it cold always reads as “not found”. Send the wake packet, then
-    /// poll the last known address until adbd answers (a cold TV takes seconds to come
-    /// up); with no address on file, wait briefly and let discovery find it awake.
+    /// Wake first, then look — but only when the TV is actually asleep. A sleeping
+    /// BRAVIA answers nothing (not Bonjour, not port 5555), so scanning it cold always
+    /// reads as “not found”; an awake one answers at once, and making it wait ten
+    /// seconds for a wake it never needed would be worse than not waking at all. One
+    /// probe decides which case this is.
     private func wakeBeforeScan() async {
-        guard let mac = WakeOnLan.parse(macAddress) else { return }
+        let knownHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if await awaitAnswer(at: knownHost, within: 0) { return }
+        guard let mac = WakeOnLan.parse(macAddress) else {
+            // Nothing to wake with; discovery alone has to find it.
+            if !knownHost.isEmpty {
+                record("Waking is not set up, so this scan cannot rouse a TV in standby. "
+                       + "Enter its MAC address to fix that.", kind: .info)
+            }
+            return
+        }
         scanProgress = "Waking the TV…"
         record("Waking the TV (\(WakeOnLan.format(mac)))", kind: .info)
         _ = WakeOnLan.send(mac: mac, subnetPrefix: TVDiscovery.localSubnetPrefix())
 
-        let knownHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if knownHost.isEmpty {
+        guard !knownHost.isEmpty else {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             return
         }
-        let deadline = Date().addingTimeInterval(10)
-        while Date() < deadline {
-            if Task.isCancelled { return }
-            if case .found = await TVDiscovery.probe(host: knownHost, timeout: 0.8) {
-                record("\(knownHost) is answering", kind: .info)
-                return
-            }
+        if await awaitAnswer(at: knownHost, within: 10) {
+            record("\(knownHost) is answering", kind: .info)
+        } else {
+            record("The TV has not answered yet — scanning anyway", kind: .info)
+        }
+    }
+
+    /// Poll one address until adbd answers, or false when `seconds` runs out. A budget of
+    /// zero means a single immediate probe, which is how the scan asks “is it awake
+    /// already?” without paying for a wake it does not need. Shared by the manual wake and
+    /// the wake-before-scan path so both agree on what “awake” means: the adb port
+    /// answering, not the packet being sent.
+    private func awaitAnswer(at knownHost: String, within seconds: Double) async -> Bool {
+        guard !knownHost.isEmpty else { return false }
+        let deadline = Date().addingTimeInterval(seconds)
+        while true {
+            if Task.isCancelled { return false }
+            if case .found = await TVDiscovery.probe(host: knownHost, timeout: 0.8) { return true }
+            // A cancelled scan and an expired budget both end here; the caller decides
+            // whether the miss means “wake it and try again” or “give up”.
+            guard Date() < deadline else { return false }
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
-        record("The TV has not answered yet — scanning anyway", kind: .info)
     }
 
     func stopScan() {

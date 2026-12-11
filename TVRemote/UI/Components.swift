@@ -96,6 +96,9 @@ struct ActionButton: View {
     var tint: Color = Theme.accent.opacity(0.18)
     var foreground: Color = .white
     var isEnabled = true
+    /// Swaps the symbol for a spinner while the action is in flight, so a button that
+    /// waits on the network says so instead of looking dead.
+    var isBusy = false
     let action: () -> Void
 
     var body: some View {
@@ -104,12 +107,14 @@ struct ActionButton: View {
             action()
         } label: {
             HStack(spacing: 7) {
-                if let symbol {
+                if isBusy {
+                    ProgressView().controlSize(.small).tint(foreground)
+                } else if let symbol {
                     Image(systemName: symbol).font(.footnote.weight(.semibold))
                 }
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
             }
-            .foregroundStyle(foreground.opacity(isEnabled ? 1 : 0.35))
+            .foregroundStyle(foreground.opacity(isEnabled || isBusy ? 1 : 0.35))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(tint))
