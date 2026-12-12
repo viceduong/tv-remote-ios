@@ -84,16 +84,14 @@ actor ADBDevice {
             // This is the failure where the route matters most: a VPN blackhole parks the socket
             // in `.waiting` until the killer fires, and then the only evidence left is where the
             // packets were aimed.
-            onNote?("Socket to \(host):\(port) went \(SocketRoute.describe(
-                interfaces: connection.currentPath?.availableInterfaces.map(\.name) ?? []))")
+            onNote?("Socket to \(host):\(port) went \(SocketRoute.describe(interfaces: route(of: connection)))")
             throw error
         }
         killer.cancel()
 
         // Recorded before the handshake so that, if it fails, the route is already on the record
         // and reads as context rather than as another complaint.
-        onNote?("Socket opened to \(host):\(port) \(SocketRoute.describe(
-            interfaces: connection.currentPath?.availableInterfaces.map(\.name) ?? []))")
+        onNote?("Socket opened to \(host):\(port) \(SocketRoute.describe(interfaces: route(of: connection)))")
 
         let device = ADBDevice(connection: connection, key: key, host: host,
                                onNote: onNote, onClose: onClose)
@@ -106,6 +104,14 @@ actor ADBDevice {
             throw error
         }
         return device
+    }
+
+    /// The interface names the socket is bound to, for `SocketRoute` to interpret.
+    ///
+    /// Asked of the path rather than of `localEndpoint`: the endpoint hides which interface the
+    /// packets leave by, and a tunnel *is* an interface name here.
+    private static func route(of connection: NWConnection) -> [String] {
+        connection.currentPath?.availableInterfaces.map(\.name) ?? []
     }
 
     private func handshake(onStage: @escaping @Sendable (ADBConnectionStage) -> Void) async throws {
