@@ -63,6 +63,10 @@ final class TVRemoteController: ObservableObject {
     @Published private(set) var isWaking = false
     /// What the last manual wake achieved, worded as advice.
     @Published private(set) var wakeReport: String?
+    /// The full text of the last failed connection: the error, the socket's own notes, and what
+    /// a follow-up probe could still see of the TV. The status pill truncates to one line, so
+    /// without this a failure cannot be read at all.
+    @Published private(set) var connectFailure: String?
     @Published private(set) var activity: [LogEntry] = []
 
     /// The address last used; persisted so the app reconnects on launch.
@@ -146,7 +150,11 @@ final class TVRemoteController: ObservableObject {
         state = .empty
         model = nil
         status = .connecting(.openingSocket)
+        connectFailure = nil
         record("Connecting to \(address):\(TVDiscovery.adbPort)", kind: .info)
+
+        // The device reports from its own actor; these are read once, in order, if this throws.
+        let notes = ConnectNotes()
 
         do {
             let identity: ADBKey
@@ -163,6 +171,9 @@ final class TVRemoteController: ObservableObject {
                 onStage: { [weak self] stage in
                     Task { @MainActor in self?.connectionStageChanged(stage) }
                 },
+                onNote: { note in
+                    notes.append(note)
+                },
                 onClose: { [weak self] error in
                     Task { @MainActor in self?.connectionDied(error) }
                 })
@@ -175,9 +186,30 @@ final class TVRemoteController: ObservableObject {
             await refreshState()
             await learnMAC()
         } catch {
-            status = .failed(message(for: error))
-            record(message(for: error), kind: .error)
+            let failure = message(for: error)
+            status = .failed(failure)
+            let text = await describeConnectFailure(error, host: address, notes: notes)
+            connectFailure = text
+            record(text, kind: .error)
         }
+    }
+
+    /// Builds the failure text, ending with what the phone can still see of the TV.
+    ///
+    /// That last step is a fresh probe, because "the session failed" and "nothing is reachable"
+    /// read exactly the same on screen and want opposite responses: one is a setting on the TV,
+    /// the other is the phone's network or a VPN. One probe is cheap next to another round of
+    /// guessing.
+    private func describeConnectFailure(_ error: Error, host: String,
+                                       notes: ConnectNotes) async -> String {
+        var verdict: String?
+        if ConnectDiagnosis.wantsProbe(for: error) {
+            let outcome = await TVDiscovery.probe(host: host, timeout: 1.5)
+            verdict = ConnectDiagnosis.verdict(host: host, outcome: outcome)
+        }
+        return ConnectDiagnosis.compose(error: message(for: error),
+                                        notes: notes.all,
+                                        verdict: verdict)
     }
 
     private func connectionStageChanged(_ stage: ADBConnectionStage) {

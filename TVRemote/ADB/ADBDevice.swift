@@ -31,6 +31,10 @@ actor ADBDevice {
     /// Called once if the session dies on its own (TV sleeps, Wi-Fi drops, adbd restarts),
     /// so the UI can stop pretending it is still connected.
     private let onClose: (@Sendable (ADBError) -> Void)?
+    /// Facts about the socket worth showing a human when connecting fails. The status pill has
+    /// room for one truncated line, and "the TV did not answer" is indistinguishable from "these
+    /// packets never reached the TV" without knowing which interface they left on.
+    private let onNote: (@Sendable (String) -> Void)?
 
     private var buffer = Data()
     private var nextLocalID: UInt32 = 1
@@ -42,10 +46,12 @@ actor ADBDevice {
     private(set) var banner = ""
 
     private init(connection: NWConnection, key: ADBKey, host: String,
+                 onNote: (@Sendable (String) -> Void)?,
                  onClose: (@Sendable (ADBError) -> Void)?) {
         self.connection = connection
         self.key = key
         self.host = host
+        self.onNote = onNote
         self.onClose = onClose
     }
 
@@ -56,6 +62,7 @@ actor ADBDevice {
         port: UInt16 = 5555,
         key: ADBKey,
         onStage: @escaping @Sendable (ADBConnectionStage) -> Void = { _ in },
+        onNote: (@Sendable (String) -> Void)? = nil,
         onClose: (@Sendable (ADBError) -> Void)? = nil
     ) async throws -> ADBDevice {
         onStage(.openingSocket)
@@ -74,12 +81,30 @@ actor ADBDevice {
             try await waitForReady(connection)
         } catch {
             killer.cancel()
+            // This is the failure where the route matters most: a VPN blackhole parks the socket
+            // in `.waiting` until the killer fires, and then the only evidence left is where the
+            // packets were aimed.
+            onNote?("Socket to \(host):\(port) went \(SocketRoute.describe(
+                interfaces: connection.currentPath?.availableInterfaces.map(\.name) ?? []))")
             throw error
         }
         killer.cancel()
 
-        let device = ADBDevice(connection: connection, key: key, host: host, onClose: onClose)
-        try await device.handshake(onStage: onStage)
+        // Recorded before the handshake so that, if it fails, the route is already on the record
+        // and reads as context rather than as another complaint.
+        onNote?("Socket opened to \(host):\(port) \(SocketRoute.describe(
+            interfaces: connection.currentPath?.availableInterfaces.map(\.name) ?? []))")
+
+        let device = ADBDevice(connection: connection, key: key, host: host,
+                               onNote: onNote, onClose: onClose)
+        do {
+            try await device.handshake(onStage: onStage)
+        } catch {
+            // A half-open socket to 5555 outlives the failed handshake otherwise, and on an old
+            // adbd that can make the follow-up probe look like a dead TV.
+            await device.close()
+            throw error
+        }
         return device
     }
 
@@ -93,16 +118,15 @@ actor ADBDevice {
         var signed = false
         var publicKeyAttempts = 0
         while true {
-            let message: ADBMessage
-            do {
-                // After the public key is sent the TV shows a dialog and waits for a human,
-                // so the second read needs a much longer grace period.
-                message = try await readMessage(timeout: publicKeyAttempts == 0 ? 10 : 90)
-            } catch {
-                throw ADBError.timeout(publicKeyAttempts == 0
-                                       ? "the TV did not answer the connection request"
-                                       : "waiting for approval on the TV")
-            }
+            // After the public key is sent the TV shows a dialog and waits for a human, so the
+            // second read needs a much longer grace period. Only the read *deadline* becomes a
+            // timeout: rewriting every failure here as one is what let a cancelled socket report
+            // itself as a slow TV and hide the real cause.
+            let firstAnswer = publicKeyAttempts == 0
+            let message = try await readMessage(
+                timeout: firstAnswer ? 10 : 90,
+                stage: firstAnswer ? "the TV did not answer the connection request"
+                                   : "waiting for approval on the TV")
 
             switch message.command {
             case .connect:
@@ -346,25 +370,49 @@ actor ADBDevice {
         return slice
     }
 
-    private func readMessage(timeout: TimeInterval) async throws -> ADBMessage {
-        let header = try await readBytesWithTimeout(ADBMessage.headerSize, timeout: timeout)
+    private func readMessage(timeout: TimeInterval, stage: String) async throws -> ADBMessage {
+        // One budget for the whole message, not one per read: a deadline that restarts for the
+        // payload makes the caller's 10 s mean 20 s.
+        let end = Date().addingTimeInterval(timeout)
+        let header = try await readBytesWithTimeout(ADBMessage.headerSize, until: end, stage: stage)
         let length = Int(header.uint32LE(at: 12))
         guard length <= 1 << 20 else {
             throw ADBError.protocolViolation("payload of \(length) bytes")
         }
         let payload = length > 0
-            ? try await readBytesWithTimeout(length, timeout: timeout)
+            ? try await readBytesWithTimeout(length, until: end, stage: stage)
             : Data()
         return try ADBMessage.decode(header: header, payload: payload)
     }
 
     /// The handshake is the only place a silent TV must be detected, so the watchdog lives here
     /// rather than on every read: cancelling the connection makes the pending receive fail.
-    private func readBytesWithTimeout(_ count: Int, timeout: TimeInterval) async throws -> Data {
+    ///
+    /// That cancellation is also how the *deadline* reaches this read, so the failure is reported
+    /// as a timeout only when the deadline is what fired — a socket that dies for any other
+    /// reason keeps its own error and says so.
+    private func readBytesWithTimeout(_ count: Int, until end: Date,
+                                      stage: String) async throws -> Data {
+        let deadline = Deadline()
         let connection = self.connection
-        let watchdog = after(timeout) { connection.cancel() }
+        let remaining = max(0.05, end.timeIntervalSinceNow)
+        let watchdog = after(remaining) {
+            deadline.elapse()
+            connection.cancel()
+        }
         defer { watchdog.cancel() }
-        return try await readBytes(count)
+
+        do {
+            let data = try await readBytes(count)
+            // The watchdog can fire while the last chunk is already in flight. The socket is
+            // cancelled either way, so a slow-but-arriving answer is still a timeout: reporting
+            // it as success would hand back a session that cannot send.
+            if deadline.hasElapsed { throw ADBError.timeout(stage) }
+            return data
+        } catch {
+            if deadline.hasElapsed { throw ADBError.timeout(stage) }
+            throw error
+        }
     }
 
     private func receiveChunk() async throws -> Data {
@@ -391,7 +439,7 @@ actor ADBDevice {
 /// timeout in this file was written that way, which turned "stop waiting, we are done" into
 /// "cancel the socket we are still using" — killing each connection as it became ready.
 func after(_ seconds: TimeInterval,
-                   perform body: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+           perform body: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
     Task {
         do {
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -399,6 +447,58 @@ func after(_ seconds: TimeInterval,
             return      // the work finished first; the deadline is moot
         }
         await body()
+    }
+}
+
+/// Records that a deadline genuinely elapsed.
+///
+/// A watchdog can only stop a pending operation by cancelling it, which is indistinguishable
+/// from the operation failing on its own. This is the bit that tells the two apart, so "timed
+/// out" is reported only when it is true.
+final class Deadline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var elapsed = false
+
+    func elapse() {
+        lock.lock()
+        defer { lock.unlock() }
+        elapsed = true
+    }
+
+    var hasElapsed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return elapsed
+    }
+}
+
+/// Words for the route a session actually took.
+///
+/// Every unexplained failure of this app so far came down to one unanswerable question: did the
+/// bytes leave on Wi-Fi toward the TV, or did something else — a VPN tunnel, the cellular
+/// interface, a router that will not pass LAN traffic — carry them off? Naming the interfaces
+/// turns that from a theory into a fact on screen.
+///
+/// It takes interface *names* (`en0`, `utun3`, `pdp_ip0`) rather than asking `NWPath` what it can
+/// route over: a VPN-over-Wi-Fi path is true for both interfaces, so a "does it use Wi-Fi?" test
+/// answers yes and hides the tunnel — the exact case worth reporting. It is also pure, so the
+/// interpretation of those names can be tested without a network.
+enum SocketRoute {
+    /// Interface name prefixes that mean the packets are leaving through a tunnel.
+    private static let tunnelPrefixes = ["utun", "ipsec", "ppp", "tap"]
+
+    static func isTunnel(_ name: String) -> Bool {
+        tunnelPrefixes.contains { name.hasPrefix($0) }
+    }
+
+    static func describe(interfaces: [String]) -> String {
+        guard !interfaces.isEmpty else { return "through no interface the phone would name" }
+        let names = interfaces.sorted().joined(separator: ", ")
+        if let tunnel = interfaces.sorted().first(where: isTunnel) {
+            return "via \(names) — \(tunnel) is a tunnel, and a VPN can take the TV's subnet "
+                + "off the LAN"
+        }
+        return "via \(names)"
     }
 }
 

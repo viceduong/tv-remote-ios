@@ -96,6 +96,8 @@ jobs:
         # -quiet keeps the log to warnings and errors; piping through xcbeautify would buy
         # prettier output at the cost of another install in CI, for a log nobody reads unless
         # the build broke.
+        # CFBundleVersion carries the commit, so the app itself can say which build it is — the
+        # phone cannot be asked, and a re-signed unchanged bundle looks exactly like an update.
         run: |
           set -euo pipefail
           xcodebuild \
@@ -105,6 +107,7 @@ jobs:
             -destination "$DESTINATION" \
             -derivedDataPath build \
             -quiet \
+            CURRENT_PROJECT_VERSION="${GITHUB_SHA:0:7}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -122,6 +125,12 @@ jobs:
           MIN=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
           echo "MinimumOSVersion=$MIN"
           test "$MIN" = "15.0"
+
+          # The commit stamp is what tells a phone running an older sideload apart from this
+          # build, so an unstamped bundle is a bundle that cannot be supported.
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          echo "CFBundleVersion=$BUILD"
+          echo "$BUILD" | grep -qE '^[0-9a-f]{7}$'
 
           # An empty NSBonjourServices is a deny-all allow-list, and a missing
           # NSLocalNetworkUsageDescription gets the permission alert rejected by App Review

@@ -19,3 +19,7 @@ xcuserdata/
 
 # CI artifacts fetched with scripts/fetch-ipa.py into dist/
 dist/
+
+# Python bytecode from the diagnostic scripts
+__pycache__/
+*.pyc

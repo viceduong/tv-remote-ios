@@ -52,6 +52,19 @@ enum Haptics {
 
 // MARK: - Buttons
 
+/// Which build is on the phone.
+///
+/// The workflow stamps `CFBundleVersion` with the commit it built, so a screen can answer the one
+/// question that otherwise costs a round trip: is this the build I was just sent? Every install is
+/// sideloaded and unsigned, and re-signing an unchanged bundle looks like an update.
+enum AppBuild {
+    static var stamp: String {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        guard let build, !build.isEmpty, build != "1" else { return "local build" }
+        return "commit \(build)"
+    }
+}
+
 struct PressableStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

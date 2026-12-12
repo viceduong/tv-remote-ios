@@ -30,6 +30,7 @@ struct ConnectSheet: View {
                     if let block = controller.scanBlock { permissionCard(block) }
                     scanCard
                     if !controller.discovered.isEmpty { resultsCard }
+                    failureCard
                     hintCard
                 }
                 .padding(16)
@@ -289,6 +290,36 @@ struct ConnectSheet: View {
         }
     }
 
+    /// Where a failed connection can actually be read.
+    ///
+    /// The status pill is one line with `.truncationMode(.middle)`, which is how a four-line
+    /// explanation became "The TV stopped connection request..". The full text, the socket's own
+    /// account of its route and the follow-up probe all live here instead — and it copies, so the
+    /// answer can leave the phone.
+    @ViewBuilder
+    private var failureCard: some View {
+        if let failure = controller.connectFailure {
+            SectionCard("Why it failed") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(failure)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    HStack(spacing: 10) {
+                        ActionButton(title: "Copy", symbol: "doc.on.doc", tint: Theme.surface) {
+                            UIPasteboard.general.string = failure
+                            Haptics.tap()
+                        }
+                        Text(AppBuild.stamp)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(Theme.secondaryText)
+                    }
+                }
+            }
+        }
+    }
+
     private var hintCard: some View {
         SectionCard("First time") {
             VStack(alignment: .leading, spacing: 6) {
@@ -304,6 +335,13 @@ struct ConnectSheet: View {
                      + "Remote start on the TV and set its MAC address above.")
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
+                // Always visible, not only after a failure: "am I running the build I was just
+                // sent?" is a question this app asked the hard way, and a commit stamp answers it
+                // at a glance.
+                Text(AppBuild.stamp)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Theme.secondaryText.opacity(0.7))
+                    .padding(.top, 2)
             }
         }
     }
