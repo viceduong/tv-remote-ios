@@ -30,7 +30,8 @@ final class ConnectDiagnosisTests: XCTestCase {
             (.failed(.refused), "Network debugging"),
             (.failed(.unroutable), "no route"),
             (.failed(.notADB), "does not speak adb"),
-            (.failed(.timedOut), "VPN")
+            (.failed(.timedOut), "VPN"),
+            (.failed(.silent), "never answered")
         ]
         for (outcome, expected) in cases {
             let verdict = ConnectDiagnosis.verdict(host: host, outcome: outcome)
@@ -49,7 +50,27 @@ final class ConnectDiagnosisTests: XCTestCase {
         let unreachable = ConnectDiagnosis.verdict(host: host, outcome: .failed(.timedOut))
         XCTAssertNotEqual(reachable, unreachable)
         XCTAssertTrue(reachable.contains("reaches the TV") || reachable.contains("socket"))
-        XCTAssertTrue(unreachable.contains("Nothing answered"))
+        XCTAssertTrue(unreachable.contains("Nothing connected"), unreachable)
+    }
+
+    /// A probe that never connected must not report that a socket opened, and one whose socket
+    /// was accepted must not be told to look for a VPN. The old single `.timedOut` branch
+    /// claimed both at once — "Nothing answered … even though a socket opened to it" — which is
+    /// self-contradictory, wrong about the one fact the probe had measured, and sent a user
+    /// hunting for a VPN profile while the TV was simply asleep.
+    func testSilenceIsNotReportedAsAConnectionAndAbsenceIsNotBlamedOnTheVPN() {
+        let absent = ConnectDiagnosis.verdict(host: host, outcome: .failed(.timedOut), transport: .remote)
+        XCTAssertFalse(absent.contains("socket opened"), absent)
+        XCTAssertTrue(absent.contains("asleep"), "standby is the commonest cause: \(absent)")
+
+        let silent = ConnectDiagnosis.verdict(host: host, outcome: .failed(.silent), transport: .remote)
+        XCTAssertNotEqual(absent, silent)
+        XCTAssertTrue(silent.contains("6466"), silent)
+        XCTAssertFalse(silent.contains("VPN"), silent)
+
+        let silentShell = ConnectDiagnosis.verdict(host: host, outcome: .failed(.silent), transport: .shell)
+        XCTAssertTrue(silentShell.contains("Network debugging"), silentShell)
+        XCTAssertNotEqual(silentShell, silent)
     }
 
     /// The probe only speaks adb, so a remote-session failure must not be answered with advice

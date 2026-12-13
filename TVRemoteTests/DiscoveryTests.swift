@@ -89,17 +89,19 @@ final class DiscoveryTests: XCTestCase {
         tally.record(.failed(.denied))
         tally.record(.failed(.unroutable))
         tally.record(.failed(.timedOut))
+        tally.record(.failed(.silent))
 
-        XCTAssertEqual(tally.checked, 7)
+        XCTAssertEqual(tally.checked, 8)
         XCTAssertEqual(tally.refused, 2)
         XCTAssertEqual(tally.notADB, 1)
         XCTAssertEqual(tally.denied, 1)
         XCTAssertEqual(tally.unroutable, 1)
         XCTAssertEqual(tally.timedOut, 1)
+        XCTAssertEqual(tally.silent, 1)
         // Every outcome must land in exactly one bucket, or the summary under-reports what the
         // scan actually did: the buckets plus the one device found have to add up to `checked`.
         XCTAssertEqual(tally.refused + tally.notADB + tally.denied + tally.unroutable
-                       + tally.timedOut + 1, tally.checked)
+                       + tally.timedOut + tally.silent + 1, tally.checked)
     }
 
     func testTallyMergeIsAdditive() {

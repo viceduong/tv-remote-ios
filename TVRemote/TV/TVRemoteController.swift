@@ -811,6 +811,8 @@ final class TVRemoteController: ObservableObject {
             probeReport = "\(value) answered, but it does not speak adb."
         case .failed(.timedOut):
             probeReport = "\(value) did not answer in 3 s. The TV may be in standby with remote start off."
+        case .failed(.silent):
+            probeReport = "\(value) accepted the connection and then said nothing. adbd is listening but not serving: turn Network debugging off and on again."
         }
         isProbing = false
     }

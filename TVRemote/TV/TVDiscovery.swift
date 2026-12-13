@@ -70,7 +70,15 @@ enum ProbeFailure: Sendable, Equatable {
     case unroutable
     /// A live socket answered, but it does not speak adb.
     case notADB
+    /// Nothing connected: the address never finished a TCP handshake within the deadline. This
+    /// is what a sleeping TV, a wrong address or a VPN carrying the subnet away looks like.
     case timedOut
+    /// The connection was established and then said nothing — no frame, or a hang-up — before
+    /// the deadline. The distinction from `timedOut` is the whole point: this iPhone does carry
+    /// traffic to that host, so advice about VPNs and subnets would be wrong, and something that
+    /// answers on the host's behalf (a router's ALG, a firewall accepting for a machine that is
+    /// gone) produces exactly this shape.
+    case silent
 }
 
 enum TVProbeOutcome: Sendable, Equatable {
@@ -119,6 +127,7 @@ struct ProbeTally: Sendable, Equatable {
     private(set) var notADB = 0
     private(set) var denied = 0
     private(set) var timedOut = 0
+    private(set) var silent = 0
 
     mutating func record(_ outcome: TVProbeOutcome) {
         checked += 1
@@ -129,6 +138,7 @@ struct ProbeTally: Sendable, Equatable {
         case .failed(.unroutable): unroutable += 1
         case .failed(.notADB): notADB += 1
         case .failed(.timedOut): timedOut += 1
+        case .failed(.silent): silent += 1
         }
     }
 
@@ -179,6 +189,9 @@ struct ScanSummary: Sendable, Equatable {
         }
         if tally.notADB > 0 {
             return text + ", \(tally.notADB) answered with something other than adb"
+        }
+        if tally.silent > 0 {
+            return text + ", \(tally.silent) accepted the connection and said nothing"
         }
         return text
     }
@@ -519,6 +532,9 @@ private final class ProbeSession: @unchecked Sendable {
     private var outcome: TVProbeOutcome?
     private var continuation: CheckedContinuation<TVProbeOutcome, Never>?
     private var buffer = Data()
+    /// Whether the TCP handshake finished, which is the only thing separating "this address is
+    /// not there" from "this address took the connection and then went quiet".
+    private var connected = false
 
     init(connection: NWConnection, host: String, port: UInt16, timeout: TimeInterval) {
         self.connection = connection
@@ -544,7 +560,7 @@ private final class ProbeSession: @unchecked Sendable {
                 }
             }
         } onCancel: {
-            queue.async { self.settle(.failed(.timedOut)) }
+            queue.async { self.settle(.failed(self.failureBeforeAnswer())) }
         }
     }
 
@@ -554,13 +570,21 @@ private final class ProbeSession: @unchecked Sendable {
         }
         connection.start(queue: queue)
         queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.settle(.failed(.timedOut))
+            self?.settle(.failed(self?.failureBeforeAnswer() ?? .timedOut))
         }
+    }
+
+    /// Which failure to report when the probe ends without a usable answer. Asked at the moment
+    /// of settling rather than decided up front, because the answer changes as soon as the
+    /// handshake completes.
+    private func failureBeforeAnswer() -> ProbeFailure {
+        connected ? .silent : .timedOut
     }
 
     private func handle(_ state: NWConnection.State) {
         switch state {
         case .ready:
+            connected = true
             sendConnect()
         case .waiting(let error):
             // The important case in this whole file. iOS parks every connection here until
@@ -572,9 +596,9 @@ private final class ProbeSession: @unchecked Sendable {
                 settle(.failed(failure))
             }
         case .failed(let error):
-            settle(.failed(TVDiscovery.classify(error) ?? .timedOut))
+            settle(.failed(TVDiscovery.classify(error) ?? failureBeforeAnswer()))
         case .cancelled:
-            settle(.failed(.timedOut))
+            settle(.failed(failureBeforeAnswer()))
         default:
             break
         }
@@ -588,7 +612,7 @@ private final class ProbeSession: @unchecked Sendable {
         connection.send(content: message.encoded(), completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             if let error {
-                self.settle(.failed(TVDiscovery.classify(error) ?? .timedOut))
+                self.settle(.failed(TVDiscovery.classify(error) ?? self.failureBeforeAnswer()))
             } else {
                 self.receive()
             }
@@ -606,7 +630,9 @@ private final class ProbeSession: @unchecked Sendable {
                 self.settle(.failed(.notADB))
             case .incomplete:
                 if error != nil || isComplete {
-                    self.settle(.failed(.timedOut))
+                    // The host hung up instead of answering the handshake. It accepted the
+                    // connection, so this is silence rather than absence.
+                    self.settle(.failed(.silent))
                 } else {
                     self.receive()
                 }
@@ -860,6 +886,7 @@ extension ProbeTally {
         total.notADB += other.notADB
         total.denied += other.denied
         total.timedOut += other.timedOut
+        total.silent += other.silent
         return total
     }
 }

@@ -104,9 +104,33 @@ enum ConnectDiagnosis {
                 + "no longer the TV. Scan again for its current address."
 
         case .failed(.timedOut):
-            return "Nothing answered \(host):5555 from this iPhone, even though a socket opened "
-                + "to it — which is what a VPN or a blocked local network looks like. Check for a "
-                + "VPN profile on the phone, then retry."
+            // Not "a socket opened to it": nothing opened. The old wording asserted a
+            // connection the probe never had, and then blamed the phone's network for it, which
+            // sent a user looking for a VPN profile that was never there. Nothing connected at
+            // all is exactly what a BRAVIA in standby looks like, so standby is named first.
+            if case .remote = transport {
+                return "Nothing connected to \(host):5555 either, so no part of that address "
+                    + "answered this iPhone. The usual cause is that the TV is asleep — its Wi-Fi "
+                    + "sleeps with it — so wake it (Wake, on the connect screen) and retry. If it "
+                    + "is awake, then check the phone for a VPN profile."
+            }
+            return "Nothing connected to \(host):5555, so no part of that address answered this "
+                + "iPhone. The TV is off or in standby with its network asleep, or this phone's "
+                + "traffic is not reaching it: wake the TV first, then check for a VPN profile."
+
+        case .failed(.silent):
+            // The connection was accepted, so every "you cannot reach the TV" explanation is
+            // wrong here; what is missing is an answer, not a route.
+            if case .remote = transport {
+                return "\(host) accepted a connection on 5555 and then said nothing, so the "
+                    + "address is live and this iPhone's packets do reach it. What did not "
+                    + "answer is the remote service on 6466: check that the TV accepts remote "
+                    + "control over the network (its Remote start setting), then pair this "
+                    + "iPhone with it."
+            }
+            return "\(host) accepted a connection on 5555 but never answered the adb handshake, "
+                + "which is what adbd looks like when it has stopped serving: turn Developer "
+                + "options ▸ Network debugging off and on again, then retry."
         }
     }
 
