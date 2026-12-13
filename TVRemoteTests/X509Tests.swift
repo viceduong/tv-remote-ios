@@ -20,7 +20,7 @@ final class X509Tests: XCTestCase {
     /// instead of verifying it. Note that the trailing `59eb1d013401201` is a 15-hex-character
     /// device id, not a MAC, so Wake-on-LAN still needs the address from adb or the user.
     private static let braviaCertificate = hexData(
-        + "30820213308201fca0030201020206014aa2cb5e68300d06092a864886f70d01"
+        "30820213308201fca0030201020206014aa2cb5e68300d06092a864886f70d01"
         + "010b0500304b3149304706035504030c4061747672656d6f74652f535650344b"
         + "44545631355f50412f5356502d44545631352f42524156494120344b20323031"
         + "352f353965623164303133343031323031301e170d3134313233313137303030"
