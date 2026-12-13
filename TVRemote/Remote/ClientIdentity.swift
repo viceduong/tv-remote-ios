@@ -217,18 +217,32 @@ struct ClientIdentity {
 
     /// The identity the keychain formed from the stored certificate and its private key.
     ///
-    /// The label narrows the query to our own certificate rather than any identity on the
-    /// device; what comes back is still only trusted after `isUsable` proves the halves match.
+    /// Not by label. An identity is not stored anywhere — the keychain synthesises one when a
+    /// certificate's `kSecAttrPublicKeyHash` meets a key's `kSecAttrApplicationLabel` — and a
+    /// label constraint on a `kSecClassIdentity` query is not a filter it honours: the query
+    /// answers with every identity on the device, which on a managed phone can be someone else's
+    /// certificate. Narrowing by label would then report "the keychain did not pair the new
+    /// certificate with its private key" while the pair is right there.
+    ///
+    /// So the pairs are enumerated and the one carrying this app's certificate is taken, which is
+    /// a question the answer cannot lie about: the bytes either match or they do not.
     private static func storedIdentity() -> SecIdentity? {
+        guard let certificate = storedCertificate() else { return nil }
+        let ours = SecCertificateCopyData(certificate) as Data
         let query: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
-            kSecAttrLabel as String: commonName,
             kSecReturnRef as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecMatchLimit as String: kSecMatchLimitAll,
         ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-        return (item as! SecIdentity)
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let identities = result as? [SecIdentity]
+        else { return nil }
+        for identity in identities {
+            guard let paired = copyCertificate(of: identity) else { continue }
+            if (SecCertificateCopyData(paired) as Data) == ours { return identity }
+        }
+        return nil
     }
 
     private static func copyCertificate(of identity: SecIdentity) -> SecCertificate? {
