@@ -51,7 +51,7 @@ struct ADBKey {
         _ = try proveSigning(created)
         discardPublicHalves()
         if storedKeys().first(where: { canSign($0) }) == nil {
-            // This session works â€” the key is in memory â€” but the next launch would quietly
+            // This session works — the key is in memory — but the next launch would quietly
             // make a new one and ask the TV for approval again.
             onNote?("The new adb key could not be read back from the keychain, so pairing may be asked for again after the app restarts.")
         }
@@ -63,7 +63,7 @@ struct ADBKey {
     /// The key attributes are nested inside `kSecPrivateKeyAttrs` on purpose: the top-level
     /// dictionary is merged into the public attributes as well, so a top-level
     /// `kSecAttrApplicationTag` with `kSecAttrIsPermanent` stores *both* halves under one tag
-    /// and a tag-only query can then hand back the public half â€” a key that exists, looks
+    /// and a tag-only query can then hand back the public half — a key that exists, looks
     /// right, and cannot sign.
     private static func create() throws -> SecKey {
         let attributes: [String: Any] = [
@@ -82,22 +82,30 @@ struct ADBKey {
         return key
     }
 
-    /// Every keychain item carrying the app's tag, private and public halves alike.
+    /// The keychain items carrying the app's tag, private half first, at most one of each
+    /// class.
     ///
-    /// All of them, rather than `kSecMatchLimitOne`: with two items under one tag the query
-    /// returns whichever the keychain lists first, and picking the wrong one is the whole bug.
+    /// Both classes are asked for by name rather than getting everything under the tag in one
+    /// `kSecMatchLimitAll` query, because the only thing that matters about the result is
+    /// which one can sign, and ordering the query is more honest than sorting a mixed array
+    /// of CoreFoundation objects afterwards.
     private static func storedKeys() -> [SecKey] {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: tag,
-            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-            kSecReturnRef as String: true,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-        ]
-        var items: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &items) == errSecSuccess,
-              let found = items as? [Any] else { return [] }
-        return found.compactMap { $0 as? SecKey }
+        var found: [SecKey] = []
+        for keyClass in [kSecAttrKeyClassPrivate, kSecAttrKeyClassPublic] {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassKey,
+                kSecAttrApplicationTag as String: tag,
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeyClass as String: keyClass,
+                kSecReturnRef as String: true,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var item: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+                  let stored = item else { continue }
+            found.append(stored as! SecKey)
+        }
+        return found
     }
 
     /// Deletes a public half stored under the app's tag, which a tag-only query could return
@@ -121,7 +129,7 @@ struct ADBKey {
         SecItemDelete(query as CFDictionary)
     }
 
-    /// Whether a key can produce an adb signature â€” the only test of a key that matters here.
+    /// Whether a key can produce an adb signature — the only test of a key that matters here.
     private static func canSign(_ key: SecKey) -> Bool {
         (try? sign(probe, with: key)) != nil
     }
@@ -140,8 +148,8 @@ struct ADBKey {
 
     /// The framework offers two shapes of the same signature, and a key that refuses one can
     /// take the other: the message form hashes inside the key operation, the digest form takes
-    /// a SHA-1 computed here. Both emit the same bytes â€” PKCS#1 padding around
-    /// `DigestInfo(SHA-1, H(token))` â€” so the second attempt costs a millisecond and nothing else.
+    /// a SHA-1 computed here. Both emit the same bytes — PKCS#1 padding around
+    /// `DigestInfo(SHA-1, H(token))` — so the second attempt costs a millisecond and nothing else.
     private static func sign(_ token: Data, with key: SecKey) throws -> Data {
         var messageError: Unmanaged<CFError>?
         if let signature = SecKeyCreateSignature(key, .rsaSignatureMessagePKCS1v15SHA1,
@@ -177,7 +185,7 @@ struct ADBKey {
         return "\(blob) \(Self.userInfo)"
     }
 
-    /// One line about the key's shape â€” never its material â€” so a failure report distinguishes
+    /// One line about the key's shape — never its material — so a failure report distinguishes
     /// a public half from a private key the platform will not sign with.
     private static func report(_ key: SecKey) -> String {
         let attributes = (SecKeyCopyAttributes(key) as? [String: Any]) ?? [:]
