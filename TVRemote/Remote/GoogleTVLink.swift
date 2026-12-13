@@ -183,17 +183,12 @@ final class GoogleTVLink: @unchecked Sendable {
         let box = PeerCertificateBox()
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { metadata, _, complete in
-            // The public SDK exposes the peer chain only as a visitor over `sec_certificate_t`
-            // handles (`sec_protocol_metadata_copy_peer_certificate` is not in it), so the leaf
-            // is the first certificate the visitor offers.
-            var leaf: Data?
-            sec_protocol_metadata_access_peer_certificate_chain(metadata) { certificate in
-                guard leaf == nil else { return }
-                let secCertificate = sec_certificate_copy_ref(certificate).takeRetainedValue()
-                leaf = SecCertificateCopyData(secCertificate) as Data
-            }
-            if let leaf = leaf {
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { metadata, trust, complete in
+            // The trust handed in here carries the chain the TV presented; the metadata visitor is
+            // only a second witness. Pairing cannot compute its secret without these bytes, and
+            // the connection stays open whether or not they were captured, so this is the one
+            // moment they exist.
+            if let leaf = PeerCertificate.leaf(trust: trust, metadata: metadata) {
                 box.put(leaf)
             }
             // Self-signed by construction: there is no authority to check it against, and the
