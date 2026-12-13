@@ -589,7 +589,11 @@ final class TVRemoteController: ObservableObject {
         var fresh = TVCommands.State.empty
         if let remote, isConnected {
             fresh.foreground = remote.currentApp
-            fresh.wakefulness = remote.isPoweredOn ? TVCommands.awake : TVCommands.asleep
+            // Nil until the TV has said something about its power, so an unanswered question
+            // stays unanswered rather than being reported as asleep.
+            if let on = remote.isPoweredOn {
+                fresh.wakefulness = on ? TVCommands.awake : TVCommands.asleep
+            }
         }
         state = fresh
 
