@@ -47,20 +47,37 @@ final class ConnectNotes: @unchecked Sendable {
 /// Turns a failure plus a follow-up probe into advice.
 enum ConnectDiagnosis {
 
+    /// Which session failed. The probe can only speak one language — adb on 5555 — so its answer
+    /// has to be read differently depending on what was actually being opened. A TV that answers
+    /// adb and waits for an approval dialog is *reachable*, which is all the probe is asked; that
+    /// dialog has nothing to do with the remote session, and telling someone to accept it when
+    /// the remote port is the one that refused sends them to the wrong screen.
+    enum Transport {
+        /// The Google TV remote session on 6466 — what the app is for.
+        case remote
+        /// The adb shell on 5555 — needed by a few commands, opened on demand.
+        case shell
+    }
+
     /// What to do next, given what this iPhone can still see of the TV.
     ///
     /// Each branch names the single thing that would change the outcome, because the two failure
     /// families look identical on screen and want opposite responses: reach the TV and fix a
     /// setting on it, or stop reaching it at all and fix the phone's network.
-    static func verdict(host: String, outcome: TVProbeOutcome) -> String {
+    static func verdict(host: String, outcome: TVProbeOutcome, transport: Transport = .shell) -> String {
         switch outcome {
         case .found(let result):
-            switch result.trust {
-            case .trusted:
+            switch (transport, result.trust) {
+            case (.remote, _):
+                return "\(host) is up — it answers on 5555, so the packets do reach the TV. "
+                    + "The remote service on 6466 did not answer: check that the TV accepts "
+                    + "remote control over the network (its Remote start setting), then connect "
+                    + "again."
+            case (.shell, .trusted):
                 return "\(host) still answers adb from this iPhone and already trusts this key, "
                     + "so the socket reaches the TV. Retry; if it fails again, restart Network "
                     + "debugging on the TV."
-            case .needsApproval:
+            case (.shell, .needsApproval):
                 return "\(host) answers adb from this iPhone and is waiting for approval. Accept "
                     + "the dialog on the TV (tick “Always allow”), then connect again."
             }
@@ -70,6 +87,11 @@ enum ConnectDiagnosis {
                 + "Turn it on in Settings ▸ TV Remote ▸ Local Network."
 
         case .failed(.refused):
+            if case .remote = transport {
+                return "\(host) is up but nothing listens on 5555, so the TV cannot be read "
+                    + "more closely from here — connect again, and if the remote port keeps "
+                    + "refusing, pair this iPhone with the TV."
+            }
             return "\(host) is up but nothing listens on 5555, so turn on Developer options ▸ "
                 + "Network debugging on the TV."
 

@@ -52,6 +52,30 @@ final class ConnectDiagnosisTests: XCTestCase {
         XCTAssertTrue(unreachable.contains("Nothing answered"))
     }
 
+    /// The probe only speaks adb, so a remote-session failure must not be answered with advice
+    /// about an adb dialog: accepting the TV's debugging prompt cannot authorise the remote
+    /// service, and a reader who follows it ends up on a screen that changes nothing.
+    func testARemoteFailureIsNotAnsweredWithAnADBDialog() {
+        let remote = ConnectDiagnosis.verdict(host: host, outcome: found(.needsApproval),
+                                             transport: .remote)
+        XCTAssertFalse(remote.contains("waiting for approval"), remote)
+        XCTAssertTrue(remote.contains("reach"), "the probe's one useful fact is reachability: \(remote)")
+
+        let shell = ConnectDiagnosis.verdict(host: host, outcome: found(.needsApproval),
+                                            transport: .shell)
+        XCTAssertTrue(shell.contains("waiting for approval"), shell)
+        XCTAssertNotEqual(remote, shell)
+    }
+
+    /// Nothing listening on 5555 is a reason to enable Network debugging when a shell was wanted,
+    /// and merely a missing second opinion when the remote session was.
+    func testAnUnprobeableTVIsNotToldToEnableADBNeedlessly() {
+        let remote = ConnectDiagnosis.verdict(host: host, outcome: .failed(.refused), transport: .remote)
+        XCTAssertFalse(remote.contains("Network debugging"), remote)
+        let shell = ConnectDiagnosis.verdict(host: host, outcome: .failed(.refused), transport: .shell)
+        XCTAssertTrue(shell.contains("Network debugging"), shell)
+    }
+
     // MARK: - Composition
 
     func testComposeKeepsTheOrderErrorThenNotesThenVerdict() {

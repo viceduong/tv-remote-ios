@@ -17,6 +17,12 @@
 //  no explanation, so the pair is only accepted once the key has signed a probe that verifies
 //  against the certificate's own public key.
 //
+//  That proof is also why a failure has to name *which* kind of failure it is. A key that will
+//  not sign is a key to throw away: the TV only knows the certificate, so an identity we cannot
+//  prove is no identity at all. But a keychain that is merely locked — a phone that has not been
+//  unlocked since it booted — would be a terrible reason to forget a pairing, so an unavailable
+//  keychain is reported and the stored identity is kept.
+//
 //  The identity is the keychain's job, not ours: iOS has no `SecIdentityCreate`
 //  (`SecIdentityCreateWithCertificate` is macOS-only, and `SecPKCS12Import` wants a PKCS#12
 //  that only an identity could produce), but a certificate whose public key matches a stored
@@ -30,6 +36,7 @@ import Security
 
 enum IdentityError: LocalizedError, Equatable {
     case keychain(String)
+    case signing(String)
     case certifying(String)
     case identityUnavailable(String)
 
@@ -37,12 +44,24 @@ enum IdentityError: LocalizedError, Equatable {
         switch self {
         case .keychain(let detail):
             return "Keychain: \(detail)"
+        case .signing(let detail):
+            return "Could not sign with the pairing key: \(detail)"
         case .certifying(let detail):
             return "Could not build the client certificate: \(detail)"
         case .identityUnavailable(let detail):
             return "Could not form a TLS identity: \(detail)"
         }
     }
+}
+
+/// The identity to use, and whether it is a new one.
+///
+/// A replacement is not a detail. The TV only knows the certificate it was paired with, so a new
+/// key and certificate mean the TV does not recognise this iPhone any more and pairing is the
+/// only way back — the caller has to say that rather than start a connection the TV will drop.
+struct LoadedIdentity {
+    let identity: ClientIdentity
+    let wasReplaced: Bool
 }
 
 struct ClientIdentity {
@@ -74,20 +93,38 @@ struct ClientIdentity {
     /// `onNote` reports a replacement: a new identity means the TV no longer recognises this
     /// iPhone, so the user has to pair again, and that is worth saying rather than leaving it
     /// to look like a network fault.
-    static func loadOrCreate(onNote: (@Sendable (String) -> Void)? = nil) throws -> ClientIdentity {
-        if let stored = load(), isUsable(stored) {
-            return stored
+    static func loadOrCreate(onNote: (@Sendable (String) -> Void)? = nil) throws -> LoadedIdentity {
+        if let stored = load() {
+            switch usability(of: stored) {
+            case .usable:
+                return LoadedIdentity(identity: stored, wasReplaced: false)
+            case .unavailable(let detail):
+                // Kept, not purged: the pairing is intact and only the keychain is shut.
+                throw IdentityError.identityUnavailable(detail)
+            case .broken:
+                break
+            }
+        } else if case .unavailable(let detail) = usabilityOfStoredKey() {
+            // `load()` comes back empty either because nothing is stored or because the keychain
+            // would not hand it over. Ask the key itself before destroying anything.
+            throw IdentityError.identityUnavailable(detail)
         }
-        if hasStoredItems() {
-            onNote?("The pairing identity stored on this iPhone could not be verified, so it was replaced. The TV will ask for a pairing code again.")
+
+        let replacing = hasStoredItems()
+        if replacing {
+            onNote?("The pairing identity stored on this iPhone could not be used, so it was replaced. Pair with the TV again to authorise the new one.")
             purge()
         }
 
         let created = try create()
-        guard isUsable(created) else {
+        switch usability(of: created) {
+        case .usable:
+            return LoadedIdentity(identity: created, wasReplaced: replacing)
+        case .unavailable(let detail):
+            throw IdentityError.identityUnavailable(detail)
+        case .broken:
             throw IdentityError.identityUnavailable("the new identity did not verify")
         }
-        return created
     }
 
     /// Drops the identity, so the next pairing starts from a new key. Used when the TV has
@@ -109,7 +146,7 @@ struct ClientIdentity {
         guard let certificate = SecCertificateCreateWithData(kCFAllocatorDefault, der as CFData) else {
             throw IdentityError.certifying("the TV would not be able to read the encoding")
         }
-        store(certificate)
+        try store(certificate)
 
         // Read the identity back instead of assuming the store took. An identity that cannot be
         // found is one the TLS handshake cannot present, so the failure belongs here, where it
@@ -149,7 +186,8 @@ struct ClientIdentity {
         ]
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
-            throw IdentityError.keychain(describe(error))
+            let reason = error.map { ($0.takeRetainedValue() as Error).localizedDescription }
+            throw IdentityError.keychain(reason ?? "the key could not be generated")
         }
         return key
     }
@@ -163,14 +201,13 @@ struct ClientIdentity {
     }
 
     private static func sign(_ message: Data, with key: SecKey) throws -> Data {
-        var error: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(key,
-                                                    .rsaSignatureDigestPKCS1v15SHA256,
-                                                    message as CFData,
-                                                    &error) else {
-            throw IdentityError.keychain(describe(error))
+        do {
+            return try RSASignature.sign(message, using: key)
+        } catch RSASignatureError.unavailable(let detail) {
+            throw IdentityError.identityUnavailable(detail)
+        } catch {
+            throw IdentityError.signing(error.localizedDescription)
         }
-        return signature as Data
     }
 
     // MARK: - Storage
@@ -203,15 +240,26 @@ struct ClientIdentity {
         return key
     }
 
-    private static func store(_ certificate: SecCertificate) {
+    /// Stores the certificate under the label `storedIdentity()` looks up.
+    ///
+    /// The label is cleared first, not only our own tag: an identity query is answered by label,
+    /// so a certificate left behind by an earlier build would be the one the keychain pairs with
+    /// the new key — and the TV would then be shown a certificate whose key this app cannot use.
+    /// A store that fails is worth saying out loud, because the failure it causes later ("no
+    /// identity") points nowhere near the real cause.
+    private static func store(_ certificate: SecCertificate) throws {
         deleteCertificate()
+        deleteCertificates(matching: [kSecAttrLabel as String: commonName])
         let query: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
             kSecAttrApplicationTag as String: certificateTag,
             kSecAttrLabel as String: commonName,
             kSecValueRef as String: certificate,
         ]
-        SecItemAdd(query as CFDictionary, nil)
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw IdentityError.keychain("the certificate could not be stored: \(describe(status))")
+        }
     }
 
     /// The stored identity, with everything taken from it rather than looked up separately: the
@@ -261,10 +309,19 @@ struct ClientIdentity {
     }
 
     private static func deleteCertificate() {
-        SecItemDelete([
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certificateTag,
-        ] as CFDictionary)
+        deleteCertificates(matching: [kSecAttrApplicationTag as String: certificateTag])
+    }
+
+    private static func deleteCertificates(matching match: [String: Any]) {
+        var query: [String: Any] = [kSecClass as String: kSecClassCertificate]
+        query.merge(match) { _, new in new }
+        SecItemDelete(query as CFDictionary)
+    }
+
+    /// The keychain's own words for a status, so a failure names something that can be looked up.
+    private static func describe(_ status: OSStatus) -> String {
+        let words = SecCopyErrorMessageString(status, nil) as String? ?? "no description"
+        return "\(words) (\(status))"
     }
 
     private static func purge() {
@@ -278,29 +335,57 @@ struct ClientIdentity {
 
     // MARK: - Proof
 
+    /// What the proof found. The middle case is the one that must not be mistaken for the last:
+    /// a locked keychain is a reason to wait, a broken key a reason to start over.
+    private enum Usability {
+        case usable
+        case unavailable(String)
+        case broken
+    }
+
     /// Whether the key and the certificate belong to each other and can actually be used.
     ///
     /// Signing a probe and verifying it against the certificate's own public key is the only
     /// check that covers both failure modes at once: a certificate for another key, and a
     /// "private" key that cannot sign (a public half stored under the same tag, which is what
     /// a careless attribute dictionary produces).
-    private static func isUsable(_ candidate: ClientIdentity) -> Bool {
-        guard candidate.tlsIdentity != nil else { return false }
-        guard let signature = try? sign(probe, with: candidate.privateKey) else { return false }
-        let certDER = SecCertificateCopyData(candidate.certificate) as Data
-        guard let numbers = try? X509Certificate.rsaNumbers(fromCertificateDER: certDER),
-              let publicDER = try? publicKeyDER(from: numbers),
-              let publicKey = SecKeyCreateWithData(publicDER as CFData, [
-                  kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-                  kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
-              ] as CFDictionary, nil) else {
-            return false
+    private static func usability(of candidate: ClientIdentity) -> Usability {
+        guard candidate.tlsIdentity != nil else { return .broken }
+        let signature: Data
+        do {
+            signature = try RSASignature.sign(probe, using: candidate.privateKey)
+        } catch RSASignatureError.unavailable(let detail) {
+            return .unavailable(detail)
+        } catch {
+            return .broken
         }
-        return SecKeyVerifySignature(publicKey,
-                                     .rsaSignatureDigestPKCS1v15SHA256,
-                                     probe as CFData,
-                                     signature as CFData,
-                                     nil)
+        guard let publicKey = certifyingPublicKey(of: candidate.certificate) else { return .broken }
+        return RSASignature.verify(signature, over: probe, using: publicKey) ? .usable : .broken
+    }
+
+    /// The same question asked of the key alone, for when no identity could be assembled.
+    private static func usabilityOfStoredKey() -> Usability {
+        guard let key = storedKey() else { return .broken }
+        do {
+            _ = try RSASignature.sign(probe, using: key)
+            return .usable
+        } catch RSASignatureError.unavailable(let detail) {
+            return .unavailable(detail)
+        } catch {
+            return .broken
+        }
+    }
+
+    /// The public key the certificate carries, rebuilt from its own bytes rather than from
+    /// whatever key the keychain happens to associate with our tag.
+    private static func certifyingPublicKey(of certificate: SecCertificate) -> SecKey? {
+        let certDER = SecCertificateCopyData(certificate) as Data
+        guard let numbers = try? X509Certificate.rsaNumbers(fromCertificateDER: certDER),
+              let publicDER = try? publicKeyDER(from: numbers) else { return nil }
+        return SecKeyCreateWithData(publicDER as CFData, [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
+        ] as CFDictionary, nil)
     }
 
     /// The PKCS#1 public key for `SecKeyCreateWithData`, which wants the bare
@@ -311,8 +396,5 @@ struct ClientIdentity {
         return DER.sequence([DER.integer(numbers.modulus), DER.integer(exponentBytes)])
     }
 
-    private static func describe(_ error: Unmanaged<CFError>?) -> String {
-        guard let error else { return "unknown error" }
-        return (error.takeRetainedValue() as Error).localizedDescription
-    }
+
 }

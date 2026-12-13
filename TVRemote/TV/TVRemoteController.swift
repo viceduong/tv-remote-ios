@@ -215,8 +215,22 @@ final class TVRemoteController: ObservableObject {
             if let existing = self.clientIdentity {
                 identity = existing
             } else {
-                identity = try ClientIdentity.loadOrCreate(onNote: { note in notes.append(note) })
-                self.clientIdentity = identity
+                let loaded = try ClientIdentity.loadOrCreate(onNote: { note in notes.append(note) })
+                self.clientIdentity = loaded.identity
+                identity = loaded.identity
+                if loaded.wasReplaced {
+                    // The TV knows a certificate, not this iPhone, so a fresh one cannot connect:
+                    // the only useful next step is pairing, and saying so is better than
+                    // spending a handshake to be refused.
+                    let detail = "This iPhone has a new pairing certificate, so the TV does not "
+                        + "recognise it yet. Press Pair and enter the code the TV shows."
+                    status = .needsPairing(detail)
+                    connectFailure = ConnectDiagnosis.compose(error: detail,
+                                                             notes: notes.all,
+                                                             verdict: nil)
+                    record(detail, kind: .error)
+                    return
+                }
             }
 
             let remote = GoogleTVRemote(host: address, identity: identity, clientName: "TV Remote")
@@ -249,7 +263,8 @@ final class TVRemoteController: ObservableObject {
             }
             let failure = message(for: error)
             status = .failed(failure)
-            let text = await describeConnectFailure(error, host: address, notes: notes)
+            let text = await describeConnectFailure(error, host: address, notes: notes,
+                                                    transport: .remote)
             connectFailure = text
             record(text, kind: .error)
         }
@@ -290,11 +305,12 @@ final class TVRemoteController: ObservableObject {
     /// the other is the phone's network or a VPN. One probe is cheap next to another round of
     /// guessing.
     private func describeConnectFailure(_ error: Error, host: String,
-                                       notes: ConnectNotes) async -> String {
+                                       notes: ConnectNotes,
+                                       transport: ConnectDiagnosis.Transport) async -> String {
         var verdict: String?
         if ConnectDiagnosis.wantsProbe(for: error) {
             let outcome = await TVDiscovery.probe(host: host, timeout: 1.5)
-            verdict = ConnectDiagnosis.verdict(host: host, outcome: outcome)
+            verdict = ConnectDiagnosis.verdict(host: host, outcome: outcome, transport: transport)
         }
         return ConnectDiagnosis.compose(error: message(for: error),
                                         notes: notes.all,
@@ -388,7 +404,8 @@ final class TVRemoteController: ObservableObject {
         } catch {
             auxTask = nil
             auxStatus = .failed(message(for: error))
-            let text = await describeConnectFailure(error, host: address, notes: notes)
+            let text = await describeConnectFailure(error, host: address, notes: notes,
+                                                    transport: .shell)
             record("The shell session could not open. \(text)", kind: .error)
             return nil
         }
@@ -819,8 +836,15 @@ final class TVRemoteController: ObservableObject {
             if let existing = clientIdentity {
                 identity = existing
             } else {
-                identity = try ClientIdentity.loadOrCreate()
-                clientIdentity = identity
+                let loaded = try ClientIdentity.loadOrCreate()
+                clientIdentity = loaded.identity
+                identity = loaded.identity
+                if loaded.wasReplaced {
+                    // Expected here, not worth a warning: pairing is exactly the step that gives
+                    // the TV the new certificate.
+                    record("This iPhone has a new pairing identity — pairing will authorise it.",
+                           kind: .info)
+                }
             }
             let remote = self.remote ?? GoogleTVRemote(host: address, identity: identity,
                                                       clientName: "TV Remote")
