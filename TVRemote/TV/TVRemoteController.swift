@@ -161,7 +161,9 @@ final class TVRemoteController: ObservableObject {
             if let existing = self.identity {
                 identity = existing
             } else {
-                identity = try ADBKey.loadOrCreate()
+                identity = try ADBKey.loadOrCreate(onNote: { note in
+                    notes.append(note)
+                })
                 self.identity = identity
             }
 
