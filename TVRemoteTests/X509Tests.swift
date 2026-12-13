@@ -178,7 +178,12 @@ final class X509Tests: XCTestCase {
         guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
             throw XCTSkip("no RSA key on this platform: \(String(describing: error))")
         }
-        let publicKeyDER = try XCTUnwrap(SecKeyCopyExternalRepresentation(key, &error) as Data?)
+        // `SecKeyCreateRandomKey` returns a private key, and exporting that yields a PKCS#1
+        // RSAPrivateKey whose second field is the modulus, not the exponent. Exporting the
+        // public half is what `ClientIdentity.exportPublicKey` does, and it is the difference
+        // between a certificate the TV can verify and one carrying the private key's shape.
+        let publicKey = try XCTUnwrap(SecKeyCopyPublicKey(key))
+        let publicKeyDER = try XCTUnwrap(SecKeyCopyExternalRepresentation(publicKey, &error) as Data?)
 
         let certificate = try X509Certificate.makeSelfSigned(
             commonName: "tvremote-ios",
