@@ -120,13 +120,15 @@ enum ConnectDiagnosis {
 
         case .failed(.silent):
             // The connection was accepted, so every "you cannot reach the TV" explanation is
-            // wrong here; what is missing is an answer, not a route.
+            // wrong here; what is missing is an answer, not a route. What the probe measured is
+            // 5555 going quiet, so that is all this may report: 6466 is named as the next thing
+            // to check, not as something observed to have failed.
             if case .remote = transport {
                 return "\(host) accepted a connection on 5555 and then said nothing, so the "
-                    + "address is live and this iPhone's packets do reach it. What did not "
-                    + "answer is the remote service on 6466: check that the TV accepts remote "
-                    + "control over the network (its Remote start setting), then pair this "
-                    + "iPhone with it."
+                    + "address is live and this iPhone's packets do reach it — the silence is "
+                    + "adbd's, not the network's. The remote session this app uses runs on 6466 "
+                    + "instead: check that the TV accepts remote control over the network (its "
+                    + "Remote start setting), then pair this iPhone with it."
             }
             return "\(host) accepted a connection on 5555 but never answered the adb handshake, "
                 + "which is what adbd looks like when it has stopped serving: turn Developer "
