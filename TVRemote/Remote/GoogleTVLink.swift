@@ -111,6 +111,26 @@ final class MessageInbox: @unchecked Sendable {
     }
 }
 
+/// Holds the TV's certificate between the TLS verify block and the link that owns it. Separate
+/// from `GoogleTVLink` only because the verify block runs before `init` completes and therefore
+/// cannot hold `self`.
+private final class PeerCertificateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Data?
+
+    func put(_ certificate: Data) {
+        lock.lock()
+        stored = certificate
+        lock.unlock()
+    }
+
+    var leaf: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
 final class GoogleTVLink: @unchecked Sendable {
     /// The TV answers every pairing step within ten seconds; anything far beyond that is a
     /// stale connection, not a slow TV.
@@ -124,8 +144,11 @@ final class GoogleTVLink: @unchecked Sendable {
     private let lock = NSLock()
     private let inbox = MessageInbox()
 
+    /// Carries the TV's certificate out of the TLS verify block. The block fires from the
+    /// handshake, which can run before `init` has finished, so it must not capture `self`.
+    private let peerBox: PeerCertificateBox
+
     private var framer = ProtoFramer()
-    private var peerCertificate: Data?
     private var isUp = false
     private var closed = false
     private var handshakeDone = false
@@ -137,9 +160,7 @@ final class GoogleTVLink: @unchecked Sendable {
     /// The TV's TLS server certificate, captured during the handshake. Pairing cannot compute
     /// its secret without it.
     var peerCertificateDER: Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        return peerCertificate
+        peerBox.leaf
     }
 
     init(host: String, port: UInt16, identity: sec_identity_t) {
@@ -147,9 +168,10 @@ final class GoogleTVLink: @unchecked Sendable {
         self.port = port
 
         let tls = NWProtocolTLS.Options()
+        let box = PeerCertificateBox()
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] metadata, _, complete in
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { metadata, _, complete in
             // The public SDK exposes the peer chain only as a visitor over `sec_certificate_t`
             // handles (`sec_protocol_metadata_copy_peer_certificate` is not in it), so the leaf
             // is the first certificate the visitor offers.
@@ -160,7 +182,7 @@ final class GoogleTVLink: @unchecked Sendable {
                 leaf = SecCertificateCopyData(secCertificate) as Data
             }
             if let leaf = leaf {
-                self?.remember(leaf)
+                box.put(leaf)
             }
             // Self-signed by construction: there is no authority to check it against, and the
             // certificate's job is to carry the RSA numbers, not to prove an identity.
@@ -179,6 +201,7 @@ final class GoogleTVLink: @unchecked Sendable {
             preconditionFailure("port \(port) is not representable as an endpoint port")
         }
         connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: parameters)
+        peerBox = box
     }
 
     // MARK: - Lifecycle
@@ -289,12 +312,6 @@ final class GoogleTVLink: @unchecked Sendable {
     }
 
     // MARK: - Settling
-
-    private func remember(_ certificate: Data) {
-        lock.lock()
-        peerCertificate = certificate
-        lock.unlock()
-    }
 
     /// Finishes the handshake promise at most once.
     private func becomeReady() {
