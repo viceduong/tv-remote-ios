@@ -24,22 +24,34 @@ import Foundation
 import Network
 import Security
 
+/// What the socket reported, as a bare clause.
+///
+/// These deliberately carry no verdict and no prefix: this is the layer that knows which bytes
+/// moved, not what the person holding the phone should do about it. `GoogleTVError` owns the
+/// sentences, and it prefixes each one exactly once — which is why a report no longer reads
+/// "No answer from the TV: No answer from the TV: the handshake with the TV did not finish".
 enum LinkError: LocalizedError, Equatable {
     case timeout(String)
     case refused(String)
+    /// The TV answered, then abort the handshake itself. TLS alerts are how a TV says it will not
+    /// talk to this client — most often an unrecognised certificate — and unlike a socket that
+    /// stays open, it is a verdict rather than a wait.
+    case tls(OSStatus)
     case closed(String)
     case unusable(String)
 
     var errorDescription: String? {
         switch self {
         case .timeout(let detail):
-            return "No answer from the TV: \(detail)"
+            return detail
         case .refused(let detail):
-            return "The TV refused the connection: \(detail)"
+            return detail
+        case .tls(let status):
+            return "the TLS handshake was refused (status \(status))"
         case .closed(let detail):
-            return "The connection to the TV closed: \(detail)"
+            return detail
         case .unusable(let detail):
-            return "The connection cannot be used: \(detail)"
+            return detail
         }
     }
 }
@@ -220,7 +232,14 @@ final class GoogleTVLink: @unchecked Sendable {
                     self.becomeReady()
                     self.read()
                 case .failed(let error):
-                    self.fail(LinkError.refused(error.localizedDescription))
+                    self.fail(Self.refusal(of: error) ?? LinkError.refused(error.localizedDescription))
+                case .waiting(let error):
+                    // iOS parks a connection here for anything it believes it can recover from,
+                    // and a TLS alert arrives as one of those. It is not recoverable: the TV has
+                    // already said no, so it is reported now rather than waited out until the
+                    // deadline, which used to spend ten seconds to learn nothing.
+                    guard let refusal = Self.refusal(of: error) else { return }
+                    self.fail(refusal)
                 case .cancelled:
                     self.fail(LinkError.closed("the TV closed the connection"))
                 default:
@@ -232,6 +251,16 @@ final class GoogleTVLink: @unchecked Sendable {
                 self?.fail(LinkError.timeout("the handshake with the TV did not finish"))
             }
         }
+    }
+
+    /// The TLS alert behind a `Network` state change, if that is what it is.
+    ///
+    /// `NWError.tls` is the handshake failing at the TLS layer, which for this TV means a
+    /// certificate it would not accept. Everything else in `.waiting` (a route that is not up, the
+    /// local-network permission still unanswered) stays waiting, because those really can clear.
+    private static func refusal(of error: NWError) -> LinkError? {
+        guard case .tls(let status) = error else { return nil }
+        return .tls(status)
     }
 
     func send(_ body: Data) async throws {

@@ -49,7 +49,7 @@ enum GoogleTVError: LocalizedError, Equatable {
         case .closed(let detail):
             return detail
         case .refused(let detail):
-            return detail
+            return "The TV refused the connection: \(detail)"
         case .unmappedKey(let title):
             return "The TV remote protocol has no code for \(title)"
         }
@@ -193,10 +193,10 @@ final class GoogleTVRemote: @unchecked Sendable {
         let link = GoogleTVLink(host: host, port: Self.apiPort, identity: tls)
         link.onClose = { [weak self, weak link] error in
             guard let self, let link else { return }
-            let reason = self.message(for: error) ?? "the TV closed the session"
-            ready.settle(.failure(GoogleTVError.closed(reason)))
-            self.sessionEnded(reason, from: link)
-        }
+            let outcome = error.map { Self.failure(for: $0) }
+                ?? GoogleTVError.closed("the TV closed the session")
+            ready.settle(.failure(outcome))
+            self.sessionEnded(outcome.localizedDescription, from: link)        }
 
         lock.lock()
         self.link = link
@@ -218,14 +218,15 @@ final class GoogleTVRemote: @unchecked Sendable {
 
     /// Whether the TV was unreachable, or simply does not recognise this iPhone.
     ///
-    /// An unpaired client is turned away inside the TLS handshake, and what arrives at the
-    /// socket afterwards reads exactly like a dead host. The pair port is the discriminator: the
-    /// TV has to let an unpaired client complete a handshake there, or nobody could ever pair.
-    /// One extra handshake, only on the failure path, replaces a guess with an answer.
+    /// An unpaired client is turned away inside the TLS handshake, and what arrives at the socket
+    /// afterwards reads exactly like a dead host. Two things tell them apart, and the verdict is
+    /// the same either way: a TLS alert, which is the TV itself refusing, and — when the failure
+    /// was quiet — a second handshake on the pair port, which the TV has to allow an unpaired
+    /// client or nobody could ever pair. The alert is asked first, because it costs nothing and
+    /// the TV said it itself.
     private func classify(_ error: Error) async -> GoogleTVError {
-        let detail = message(for: error) ?? "the connection failed"
-        guard let tls = identity.tlsIdentity else {
-            return .unusableIdentity(detail)
+        guard !Self.isTLSRefusal(error), let tls = identity.tlsIdentity else {
+            return Self.verdict(after: error, pairPortAnswers: false)
         }
         let probe = GoogleTVLink(host: host, port: Self.pairPort, identity: tls)
         let answers: Bool
@@ -236,9 +237,27 @@ final class GoogleTVRemote: @unchecked Sendable {
             answers = false
         }
         probe.close()
-        return answers
-            ? .needsPairing("The TV is up but does not recognise this iPhone, so it needs to be paired: start pairing and enter the code the TV shows.")
-            : .unreachable(detail)
+        return Self.verdict(after: error, pairPortAnswers: answers)
+    }
+
+    /// Whether the failure was the TV refusing the handshake rather than nothing answering.
+    static func isTLSRefusal(_ error: Error) -> Bool {
+        guard let link = error as? LinkError, case .tls = link else { return false }
+        return true
+    }
+
+    /// The verdict for a failed connect, from what the link reported and whether the pair port
+    /// answered. Pure, and separate from the probe that answers the second question, so the
+    /// choice of sentence can be pinned without a TV on the network.
+    static func verdict(after error: Error, pairPortAnswers: Bool) -> GoogleTVError {
+        if isTLSRefusal(error) {
+            // The TV answered and then said no. Nothing about the network is in doubt.
+            return .needsPairing("The TV answered, then refused the secure session — which is what it does when it does not recognise this iPhone. Start pairing and enter the code the TV shows.")
+        }
+        if pairPortAnswers {
+            return .needsPairing("The TV is up but does not recognise this iPhone, so it needs to be paired: start pairing and enter the code the TV shows.")
+        }
+        return failure(for: error)
     }
 
     // MARK: - Reading
@@ -251,9 +270,9 @@ final class GoogleTVRemote: @unchecked Sendable {
                     let body = try await link.receive(timeout: Self.idleTimeout)
                     try await self.handle(try RemoteMessage.parse(body), on: link, ready: ready)
                 } catch {
-                    let reason = self.message(for: error) ?? "the session with the TV ended"
-                    ready.settle(.failure(GoogleTVError.closed(reason)))
-                    self.sessionEnded(reason, from: link)
+                    let outcome = Self.failure(for: error)
+                    ready.settle(.failure(outcome))
+                    self.sessionEnded(outcome.localizedDescription, from: link)
                     return
                 }
             }
@@ -385,9 +404,9 @@ final class GoogleTVRemote: @unchecked Sendable {
         do {
             try await link.send(body)
         } catch {
-            let reason = message(for: error) ?? "the TV stopped accepting messages"
-            sessionEnded(reason, from: link)
-            throw GoogleTVError.closed(reason)
+            let outcome = Self.failure(for: error)
+            sessionEnded(outcome.localizedDescription, from: link)
+            throw outcome
         }
     }
 
@@ -515,9 +534,24 @@ final class GoogleTVRemote: @unchecked Sendable {
         endPairing()
     }
 
-    private func message(for error: Error?) -> String? {
-        guard let error else { return nil }
-        return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    /// The app-facing error for whatever the link reported.
+    ///
+    /// The link knows which bytes moved and says so in a bare clause; this is where that becomes
+    /// a sentence, once. Anything already carrying its own wording passes through untouched, so
+    /// no message can be prefixed twice.
+    static func failure(for error: Error) -> GoogleTVError {
+        if let error = error as? GoogleTVError { return error }
+        guard let link = error as? LinkError else {
+            return .closed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+        switch link {
+        case .timeout(let detail):
+            return .unreachable(detail)
+        case .refused(let detail):
+            return .refused(detail)
+        case .tls, .closed, .unusable:
+            return .closed(link.errorDescription ?? "the connection to the TV failed")
+        }
     }
 }
 
