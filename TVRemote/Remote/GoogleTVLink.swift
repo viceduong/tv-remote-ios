@@ -123,20 +123,20 @@ final class MessageInbox: @unchecked Sendable {
     }
 }
 
-/// Holds the TV's certificate between the TLS verify block and the link that owns it. Separate
-/// from `GoogleTVLink` only because the verify block runs before `init` completes and therefore
-/// cannot hold `self`.
+/// Holds what the TLS handshake offered between the verify block and the link that owns it.
+/// Separate from `GoogleTVLink` only because the verify block runs before `init` completes and
+/// therefore cannot hold `self`.
 private final class PeerCertificateBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var stored: Data?
+    private var stored = PeerCertificate.Reading(leaf: nil, account: "the handshake was never verified")
 
-    func put(_ certificate: Data) {
+    func put(_ reading: PeerCertificate.Reading) {
         lock.lock()
-        stored = certificate
+        stored = reading
         lock.unlock()
     }
 
-    var leaf: Data? {
+    var reading: PeerCertificate.Reading {
         lock.lock()
         defer { lock.unlock() }
         return stored
@@ -172,7 +172,12 @@ final class GoogleTVLink: @unchecked Sendable {
     /// The TV's TLS server certificate, captured during the handshake. Pairing cannot compute
     /// its secret without it.
     var peerCertificateDER: Data? {
-        peerBox.leaf
+        peerBox.reading.leaf
+    }
+
+    /// What the handshake offered, so a miss can name what was seen instead of guessing.
+    var peerCertificateAccount: String {
+        peerBox.reading.account
     }
 
     init(host: String, port: UInt16, identity: sec_identity_t) {
@@ -183,14 +188,18 @@ final class GoogleTVLink: @unchecked Sendable {
         let box = PeerCertificateBox()
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
+        // A resumed session carries no Certificate message: the certificate was exchanged when the
+        // session was first established, and re-presenting it is exactly the work resumption skips.
+        // The TV's key lives in those bytes and nowhere else, so the handshake has to be a full one
+        // every time — these two switches are what this app is trading a saved round trip for.
+        sec_protocol_options_set_tls_resumption_enabled(tls.securityProtocolOptions, false)
+        sec_protocol_options_set_tls_tickets_enabled(tls.securityProtocolOptions, false)
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { metadata, trust, complete in
             // The trust handed in here carries the chain the TV presented; the metadata visitor is
             // only a second witness. Pairing cannot compute its secret without these bytes, and
             // the connection stays open whether or not they were captured, so this is the one
             // moment they exist.
-            if let leaf = PeerCertificate.leaf(trust: trust, metadata: metadata) {
-                box.put(leaf)
-            }
+            box.put(PeerCertificate.read(trust: trust, metadata: metadata))
             // Self-signed by construction: there is no authority to check it against, and the
             // certificate's job is to carry the RSA numbers, not to prove an identity.
             complete(true)

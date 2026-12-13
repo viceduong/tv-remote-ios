@@ -15,7 +15,9 @@
 //  which reported nothing on iOS 15.6.1 even though the connection was up and carrying pairing
 //  messages. The verify block's `sec_trust_t` carries the same chain and is the direct route, so
 //  what is pinned here is that a trust built from one certificate yields exactly that
-//  certificate's DER, and that the DER still parses into the RSA numbers the digest consumes.
+//  certificate's DER, and that the DER still parses into the RSA numbers the digest consumes —
+//  plus the account a miss will print, since both routes can come back empty for one reason that
+//  has nothing to do with either: a resumed session carries no certificate.
 //
 
 import Network
@@ -45,6 +47,22 @@ final class PeerCertificateTests: XCTestCase {
         let fromPublicKey = try X509Certificate.rsaNumbers(fromPublicKeyDER: publicKeyDER)
         XCTAssertEqual(fromCertificate.modulus, fromPublicKey.modulus)
         XCTAssertEqual(fromCertificate.exponent, fromPublicKey.exponent)
+    }
+
+    /// A miss that says nothing useful is how the reader ended up hunting the network the last
+    /// time, so the account names what was seen — and when nothing was seen at all it names the
+    /// one cause that produces no certificate on a handshake that otherwise succeeds.
+    func testTheAccountOfAMissNamesWhatWasSeenAndTheLikeliestCause() {
+        let nothing = PeerCertificate.account(chainCount: 0, visited: false)
+        XCTAssertTrue(nothing.contains("the trust held 0 certificates"), nothing)
+        XCTAssertTrue(nothing.contains("the visitor offered nothing"), nothing)
+        XCTAssertTrue(nothing.contains("resumed session"), nothing)
+        XCTAssertFalse(nothing.contains("network"), nothing)
+
+        let read = PeerCertificate.account(chainCount: 1, visited: true)
+        XCTAssertTrue(read.contains("the trust held 1 certificate;" ), read)
+        XCTAssertTrue(read.contains("the visitor offered a chain"), read)
+        XCTAssertFalse(read.contains("resumed session"), read)
     }
 
     // MARK: - Fixtures

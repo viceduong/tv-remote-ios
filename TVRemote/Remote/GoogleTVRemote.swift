@@ -465,9 +465,9 @@ final class GoogleTVRemote: @unchecked Sendable {
         }
         guard let certificate = link.peerCertificateDER else {
             // The session is up and carrying pairing messages at this point, so silence here is a
-            // capture failure, not a connection one — say which, or the next reader goes hunting
-            // the network.
-            throw GoogleTVError.closed("The session with the TV is open, but its certificate could not be read from the handshake, so its key cannot be checked against the code.")
+            // capture failure, not a connection one — say which, and say what the handshake did
+            // offer, or the next reader goes hunting the network.
+            throw GoogleTVError.closed("The session with the TV is open, but its certificate could not be read from the handshake (\(link.peerCertificateAccount)), so its key cannot be checked against the code.")
         }
 
         let digest: Data
