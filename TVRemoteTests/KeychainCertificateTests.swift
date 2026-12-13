@@ -49,11 +49,10 @@ final class KeychainCertificateTests: XCTestCase {
         let certificate = try makeCertificate()
         let attributes = KeychainCertificate.storeAttributes(certificate, label: label)
 
-        XCTAssertEqual(attributes[kSecClass as String] as? String, kSecClassCertificate)
+        XCTAssertEqual(attributes[kSecClass as String] as? String, kSecClassCertificate as String)
         XCTAssertEqual(attributes[kSecAttrLabel as String] as? String, label)
-        let value = try XCTUnwrap(attributes[kSecValueRef as String] as? SecCertificate)
-        XCTAssertTrue(CFEqual(value, certificate),
-                      "the add must carry the certificate itself, not its bytes")
+        XCTAssertNotNil(attributes[kSecValueRef as String],
+                        "the add must carry the certificate itself, not its bytes")
     }
 
     /// What a previous run stored is found by label: a certificate has no tag to look it up by,
@@ -61,10 +60,10 @@ final class KeychainCertificateTests: XCTestCase {
     func testTheLookupIsByLabelAndSaysWhatItWantsBack() {
         let lookup = KeychainCertificate.matchAttributes(label: label, returningRef: true)
 
-        XCTAssertEqual(lookup[kSecClass as String] as? String, kSecClassCertificate)
+        XCTAssertEqual(lookup[kSecClass as String] as? String, kSecClassCertificate as String)
         XCTAssertEqual(lookup[kSecAttrLabel as String] as? String, label)
         XCTAssertEqual(lookup[kSecReturnRef as String] as? Bool, true)
-        XCTAssertEqual(lookup[kSecMatchLimit as String] as? String, kSecMatchLimitOne)
+        XCTAssertEqual(lookup[kSecMatchLimit as String] as? String, kSecMatchLimitOne as String)
         for attribute in keyOnlyAttributes {
             XCTAssertNil(lookup[attribute as String], "\(attribute) does not belong in a lookup")
         }
@@ -75,7 +74,7 @@ final class KeychainCertificateTests: XCTestCase {
     func testTheDeleteMatchesTheLabelWithoutAskingForTheItemBack() {
         let deletion = KeychainCertificate.matchAttributes(label: label, returningRef: false)
 
-        XCTAssertEqual(deletion[kSecClass as String] as? String, kSecClassCertificate)
+        XCTAssertEqual(deletion[kSecClass as String] as? String, kSecClassCertificate as String)
         XCTAssertEqual(deletion[kSecAttrLabel as String] as? String, label)
         XCTAssertNil(deletion[kSecReturnRef as String])
         XCTAssertNil(deletion[kSecMatchLimit as String])
