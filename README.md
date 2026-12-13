@@ -103,6 +103,22 @@ not the bundle id, is what identifies this remote to the TV.
 Step 3 happens once. The phone keeps an RSA-2048 key in the iOS keychain and the TV keeps the
 matching entry in `/data/misc/adb/adb_keys`.
 
+The keychain can hold a *public* half under the same tag as the private key — a key that
+exists, decodes, and cannot sign — so nothing trusts a stored key by inspection: the app reads
+the private item by class, proves it signs a throwaway challenge before opening a socket, and
+replaces it (asking for a fresh approval on the TV) if it cannot.
+
+### When a connection fails
+
+A failed connect opens a **Why it failed** card with selectable text and a **Copy** button. It
+has three parts: the error, the notes the socket reported (which interface and local address
+it went out on, and whether it went through a tunnel), and one probe of the TV from the phone
+to say whether the TV answers at all. "The session failed" and "nothing is reachable" read
+identically on screen and want opposite fixes, so the last line names which one it is.
+
+The same card — and the *First time* hint — shows `commit <sha>`, the build stamp. If it is
+missing or is not the build you meant to install, you are running an older app.
+
 ## Layout
 
 ```
@@ -113,7 +129,11 @@ TVRemote/
   Assets.xcassets, TVRemoteApp.swift
 Support/Info.plist          local-network permission, dark only, no encryption exemption needed
 project.yml                 canonical project definition (XcodeGen)
-scripts/                    build-ipa.sh, fetch-ipa.py, make-icon.py
+scripts/                    build-ipa.sh, fetch-ipa.py, make-icon.py, check-braces.py,
+                            plus the LAN/adb diagnostics from a PC: find-tv.py,
+                            replay-handshake.py, manual-wake.py, wake-bound.py,
+                            ssdp-look.py, mdns-browse.py, who-is-on-the-lan.py,
+                            fingerprint-host.py
 docs/PROTOCOL.md            adb wire format, pairing, sync, discovery
 ```
 
@@ -143,6 +163,7 @@ Design notes worth knowing before editing:
 | TV unreachable after a router reboot | The address moved; scan again, or reserve a DHCP lease for MAC `18:4f:32:9b:5b:df` |
 | Scan finds nothing at all | Check *Settings ▸ TV Remote ▸ Local Network*. iOS withholds every connection until this is on, and a past "Don't Allow" is silent and permanent |
 | Scan reports "host(s) up with port 5555 closed" | The TV is reachable but network debugging is off — re-check *Developer options ▸ Network debugging* |
+| "Could not sign the adb challenge" with `OSStatus -50` | The keychain handed back a public key; no public key can sign. The app now loads the private half by class and replaces an unusable key, so this only reappears with a build older than `e23abb6` |
 | Scans never find the TV until it is switched on by hand | Wake-on-LAN did not get through: turn on *Settings ▸ Network ▸ Remote start* and check the wake-up (MAC) address in the app. From deep standby this model's NIC often ignores the packet — that part is the TV, not the scan |
 
 ## Roadmap
