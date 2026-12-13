@@ -88,6 +88,14 @@ enum ConnectDiagnosis {
         }
     }
 
+    /// Emitted 20 s into the approval wait, while the user is still watching the TV.
+    ///
+    /// The dialog is not the only thing that can fail here: adbd hands the key to SystemServer
+    /// over a socket, and if that side is not listening the key goes nowhere — same absence of a
+    /// dialog, same silence. Toggling Network debugging restarts adbd and re-registers it.
+    static let noDialogHint = "No approval dialog on the TV after 20 s. If none appears, turn "
+        + "Developer options ▸ Network debugging off and on again, then connect again."
+
     /// The block of text the failure card shows.
     static func compose(error: String, notes: [String], verdict: String?) -> String {
         var lines = [error]

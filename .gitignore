@@ -23,3 +23,7 @@ dist/
 # Python bytecode from the diagnostic scripts
 __pycache__/
 *.pyc
+
+# Documentation is source, not scratch. This machine's global excludes file ignores *.md, which
+# silently kept docs/PROTOCOL.md out of the repository while README.md linked to it.
+!docs/*.md

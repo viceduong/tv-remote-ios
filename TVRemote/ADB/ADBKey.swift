@@ -171,8 +171,13 @@ struct ADBKey {
         Data(Insecure.SHA1.hash(data: data))
     }
 
-    /// The `base64 + " " + user@host` blob for `ADB_AUTH_RSAPUBLICKEY`.
-    func androidPublicKey() throws -> String {
+    /// The `AUTH arg0=3` field: `base64(blob) + " " + user@host`, as `adb` sends it.
+    ///
+    /// adbd forwards this whole string to SystemServer, which parses the base64 and prints the
+    /// rest in the approval dialog — so the user@host half is what lets a human tell this phone
+    /// apart from the PC that already paired. The terminator is `ADBDevice`'s business, because
+    /// it is a property of the packet rather than of the key.
+    func publicKeyField() throws -> String {
         guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
             throw ADBError.keyUnavailable("the key has no public half")
         }

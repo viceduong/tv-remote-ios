@@ -1,0 +1,162 @@
+# Protocol notes
+
+What this app speaks, and why. The short version: **adb over TCP, implemented from the wire
+up**, because that is the transport `D:/plex-tv/TV-DRIVING.md` already proves works on this
+TV and iOS ships no adb client.
+
+Target: Sony BRAVIA KD-49X8000C, Android TV 7.0 (API 24), `armeabi-v7a`, adbd listening on
+`*:5555` with network debugging enabled.
+
+```
+iPhone ── TCP 5555 ── TV adbd ── shell:  input keyevent …
+                            └── sync:   RECV /data/local/tmp/screenshot.png
+```
+
+## 1. Transport
+
+Plain TCP, no TLS. The TLS flavour of adb (`STLS`, "wireless debugging") only exists on
+Android 11+, so it is dead weight here; `STLS` is decoded but never sent.
+
+Every message is a 24-byte little-endian header followed by `payload_length` bytes:
+
+| offset | size | field |
+|---|---|---|
+| 0 | 4 | `command` (ASCII name read as a little-endian u32) |
+| 4 | 4 | `arg0` |
+| 8 | 4 | `arg1` |
+| 12 | 4 | `payload_length` |
+| 16 | 4 | `checksum` |
+| 20 | 4 | `magic` = `command ^ 0xFFFFFFFF` |
+
+Commands used: `CNXN 0x4E584E43`, `AUTH 0x48545541`, `OPEN 0x4E45504F`, `OKAY 0x59414B4F`,
+`WRTE 0x45545257`, `CLSE 0x45534C43`, `SYNC 0x434E5953`.
+
+Two details that break naive implementations:
+
+* **`checksum` is a sum, not a CRC.** Unsigned 32-bit wrapping sum of the payload bytes.
+* **`magic` is a complement check.** A frame whose `magic != command ^ 0xFFFFFFFF` is rejected,
+  which is also the cheapest way to tell "adb device" from "something else on port 5555".
+
+We advertise `version = 0x01000001` and `max_payload = 4096` — Android 7's adbd predates the
+1 MiB window, and the services used here never need more than that.
+
+## 2. Pairing (AUTH)
+
+1. Host sends `CNXN` with payload `host::`.
+2. Device replies `AUTH` `arg0=1` (token) with a 20-byte challenge.
+3. Host signs the challenge with **RSA-2048, PKCS#1 v1.5, SHA-1** and sends `AUTH arg0=2`.
+   If the TV already knows this key, the next message is `CNXN` — done.
+4. Otherwise the device sends another token. The host answers `AUTH arg0=3` with
+   `base64(public_key_blob) + " " + "tvremote@ios" + NUL`, and the TV pops up
+   *"Allow USB debugging?"* showing **tvremote@ios** as the requesting computer.
+   The NUL is mandatory — see *The terminator* below.
+5. Approve once with the Sony remote, tick *Always allow*. The TV appends the key to
+   `/data/misc/adb/adb_keys`, and every later connect is silent.
+
+The host key lives in the iOS keychain, application tag `dev.pi.tvremote.adb.key`,
+`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. It is generated on first use and never
+leaves the device.
+
+### The 524-byte public key blob
+
+adb does not accept a PEM or DER key; it wants Android's internal `RSAPublicKey` struct:
+
+| bytes | content |
+|---|---|
+| 4 | `modulus_size_words` (64 for RSA-2048) |
+| 4 | `n0inv` = `-1 / n mod 2^32`, five Newton iterations |
+| 256 | modulus, **little-endian**, 64 u32 limbs |
+| 256 | `rr` = `2^4096 mod n`, little-endian |
+| 4 | exponent (65537) |
+
+`AndroidRSAPublicKey.swift` builds this from `SecKeyCopyExternalRepresentation` (PKCS#1 DER).
+Two traps worth recording:
+
+* On the wire the blob is *little*-endian, but the DER modulus is big-endian: limb *i* is the
+  big-endian read of bytes `[(63 - i) * 4 ..< (64 - i) * 4]`. Reading limbs little-endian gives
+  a plausible-looking, wrong key, and the TV rejects it silently.
+* `n0inv` is the *negated* inverse: `(n0 * n0inv) mod 2^32 == 0xFFFFFFFF`.
+
+The blob is base64-encoded, the requester name is appended after a space, and the whole thing
+is **NUL-terminated**.
+
+### The terminator
+
+That last byte is not decoration. `adb_auth_confirm_key` in `system/core/adb/adb_auth_client.cpp`
+begins:
+
+```c
+if (key[len - 1] != '\0') {
+    D("Key must be a null-terminated string");
+    return;
+}
+```
+
+`len` is the packet's `data_length`, so a key sent without the terminator takes that `return`:
+the key is never written to the framework socket, SystemServer never raises the dialog, adbd
+replies with nothing at all, and the host waits out its grace period against a TV that appears
+to have gone to sleep. There is no error on either side — this failure is *silent by
+construction*, which is why it cost a build.
+
+`adb` on a PC gets this right by accident of its own convenience: `adb_auth_get_userkey` copies
+the `.pub` file, writes `data[size] = '\0'`, and returns `size + 1`.
+
+The requester name matters too: adbd forwards the whole string as `PK<key>` to SystemServer,
+which parses base64 up to the first space and prints the remainder as the requesting computer.
+
+## 3. Services
+
+`OPEN` carries the service string in its own payload, so no write window is needed for the
+common case:
+
+* `shell:<command>` — the classic (v1) shell service. Output arrives as `WRTE` frames and the
+  device closes with `CLSE` when the command exits. This is a **pty**, so `\r\n` is normalised
+  and binary output would be corrupted.
+* `sync:` — device-side file transfer. After `OKAY`, the host writes a request
+  (`"RECV"` + little-endian u32 path length + path) as `WRTE`, and the device replies with
+  `DATA` frames, then `DONE` (4-byte id + 4-byte length 0) or `FAIL` (id + length + message).
+
+Invariants the session enforces:
+
+* **Every inbound `WRTE` is answered with `OKAY`.** Without that the device stops after its
+  first window and the command appears to hang.
+* **Every request has a watchdog.** Shell 30 s, sync 30–60 s, handshake 10 s (90 s once a
+  public key has been sent and a human has to press a button on the TV).
+* **`CLSE` on completion**, so adbd does not leak the stream on a 1.5 GB device.
+* A connection may die at any time (TV sleeps, Wi-Fi roams). `onClose` reports it once, and the
+  UI stops pretending to be connected.
+
+## 4. Screenshots
+
+`screencap -p /data/local/tmp/tvremote-screen.png`, then `sync:` `RECV` that path, then
+`rm -f`. Not `screencap -p` on stdout: the shell is a pty and would rewrite every `\n` inside
+the PNG. `/data/local/tmp` is writable by the adbd shell user; `/sdcard` needs a permission
+round trip on this build and is slower.
+
+## 5. Discovery
+
+No mDNS: adb-over-TCP on Android 7 advertises nothing. The app derives its own `/24` from
+`getifaddrs` (preferring `en0`) and probes `1…254` on port 5555 with ~24 sockets in flight and
+a 1 s timeout each.
+
+A probe stops **one step short** of the handshake:
+
+* send `CNXN` `host::` and read the first reply;
+* `AUTH token` → an adb device that does not know us yet (`needsApproval`);
+* `CNXN` → an adb device that does (`trusted`, model parsed out of `ro.product.model=`).
+
+This never prompts the TV, because the approval dialog only appears after a public key has been
+sent — and a probe never sends one. Sweeping the network several times a day therefore does not
+put dialogs on the screen.
+
+## 6. What was deliberately not implemented
+
+* **Sony IRCC** (`POST /sony/ircc` with `X-Auth-PSK`, SOAP `X_SendIRCC`): real, and works, but it
+  cannot launch an app by package, take a screenshot, or type text. It is the natural way to add
+  IR power-on later if wake-on-LAN proves unreliable from deep standby.
+* **Google TV remote protocol v2** (`com.google.android.tv.remote.service`): the modern path, and
+  not available on Android TV 7.
+* **Wake-on-LAN as a silent retry**: `TVWake.swift` sends the magic packet, but only as an
+  explicit step the user takes, because `TV-DRIVING.md` records that this model's NIC often
+  ignores it from deep standby — so the app reports what it did instead of pretending the TV
+  is awake.

@@ -89,4 +89,20 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(ADBMessage(command: .open, payload: .adbString("host::")).payload,
                        Data("host::\0".utf8))
     }
+
+    /// adbd drops a public key whose last byte is not `'\0'` — silently, with no dialog and no
+    /// reply — so the terminator is the difference between "approve on the TV" and a client
+    /// that waits 90 s for a dialog the TV was never asked to show.
+    func testTheAuthPublicKeyPayloadIsNulTerminated() throws {
+        let field = try AndroidRSAPublicKey.encode(
+            modulus: Data(repeating: 0xbd, count: 256), exponent: 65537) + " tvremote@ios"
+        let payload = ADBDevice.authPublicKeyPayload(field)
+
+        XCTAssertEqual(payload.last, 0)
+        XCTAssertEqual(payload.count, field.utf8.count + 1)
+        // The key itself is untouched: strip the terminator and the field still parses.
+        let text = String(decoding: payload.dropLast(), as: UTF8.self)
+        XCTAssertEqual(text, field)
+        XCTAssertEqual(Data(base64Encoded: String(text.split(separator: " ")[0]))?.count, 524)
+    }
 }

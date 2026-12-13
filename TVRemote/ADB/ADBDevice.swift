@@ -114,8 +114,31 @@ actor ADBDevice {
         connection.currentPath?.availableInterfaces.map(\.name) ?? []
     }
 
+    /// The `AUTH arg0=3` payload: the key field `adb` sends, plus the NUL adbd requires.
+    ///
+    /// The NUL is not decoration. adbd's `adb_auth_confirm_key` opens with
+    ///
+    ///     if (key[len - 1] != '\0') { D("Key must be a null-terminated string"); return; }
+    ///
+    /// and that `return` is the whole failure mode: the key never reaches the framework socket,
+    /// so SystemServer never raises *"Allow USB debugging?"*, adbd sends nothing back, and the
+    /// client waits out its grace period against a TV that looks asleep. No error, no dialog,
+    /// no trace. `adb` on a PC sends `size + 1` bytes from `adb_auth_get_userkey`, `.pub` file
+    /// included, for exactly this reason.
+    static func authPublicKeyPayload(_ field: String) -> Data {
+        Data.adbString(field)
+    }
+
     private func handshake(onStage: @escaping @Sendable (ADBConnectionStage) -> Void) async throws {
         onStage(.handshaking)
+
+        // If adbd swallows the key there is no error to report and the read below simply waits.
+        // Saying so at 20 s — while the user is still looking at a TV with no dialog on it — is
+        // the difference between a dead end and an instruction.
+        var silentDialog: Task<Void, Never>?
+        defer { silentDialog?.cancel() }
+        let note = onNote
+
         try await send(ADBMessage(command: .connect,
                                   arg0: ADBMessage.version,
                                   arg1: ADBMessage.maxPayload,
@@ -129,6 +152,14 @@ actor ADBDevice {
             // timeout: rewriting every failure here as one is what let a cancelled socket report
             // itself as a slow TV and hide the real cause.
             let firstAnswer = publicKeyAttempts == 0
+            // Once the key is on the wire the only thing left is a human reading a dialog, so
+            // narrate the wait: if adbd swallowed the key there is no error to report and this
+            // read simply runs out of time against a TV that looks asleep.
+            if !firstAnswer && silentDialog == nil {
+                silentDialog = after(20) {
+                    if let note { note(ConnectDiagnosis.noDialogHint) }
+                }
+            }
             let message = try await readMessage(
                 timeout: firstAnswer ? 10 : 90,
                 stage: firstAnswer ? "the TV did not answer the connection request"
@@ -155,9 +186,10 @@ actor ADBDevice {
                     guard publicKeyAttempts < 3 else { throw ADBError.authenticationRejected }
                     publicKeyAttempts += 1
                     onStage(.awaitingApprovalOnTV)
-                    try await send(ADBMessage(command: .auth,
-                                              arg0: ADBAuthType.rsaPublicKey.rawValue,
-                                              payload: Data(try key.androidPublicKey().utf8)))
+                    try await send(ADBMessage(
+                        command: .auth,
+                        arg0: ADBAuthType.rsaPublicKey.rawValue,
+                        payload: ADBDevice.authPublicKeyPayload(try key.publicKeyField())))
                 }
 
             case .close:

@@ -98,7 +98,9 @@ not the bundle id, is what identifies this remote to the TV.
    **Local Network** access the first time — allow it. Denying it does not fail loudly: every
    connection simply never connects, so the scan reports an empty network forever.
 3. **On the TV:** an *Allow USB debugging?* dialog appears showing **tvremote@ios**. Accept it
-   with the Sony remote and tick *Always allow*.
+   with the Sony remote and tick *Always allow*. It arrives about a second after the pill says
+   *Approve on the TV*; no dialog within 20 s means the key never reached the TV, and the card
+   says which setting to toggle.
 
 Step 3 happens once. The phone keeps an RSA-2048 key in the iOS keychain and the TV keeps the
 matching entry in `/data/misc/adb/adb_keys`.
@@ -155,7 +157,7 @@ Design notes worth knowing before editing:
 
 | Symptom | Cause |
 |---|---|
-| "Approve on the TV" never resolves | The dialog is behind the current app — press Home on the Sony remote |
+| "Approve on the TV" never resolves | The dialog is behind the current app — press Home on the Sony remote. If it never appears at all, adbd dropped the key: builds before `e23abb6`+NUL sent the public key without the NUL terminator `adb_auth_confirm_key` requires, so the TV was never asked. The card now says so after 20 s; toggling *Developer options ▸ Network debugging* off and on forces a fresh request |
 | "The TV refused this key" | Approval was declined three times; reconnect and accept the dialog |
 | "This iPhone is not on Wi-Fi" | Scanning needs a Wi-Fi `en0` address; cellular-only cannot reach the TV |
 | Keys work, screenshots time out | `screencap` on this SoC takes 2–4 s; it is slower than the 30 s guard only if the TV is asleep |
