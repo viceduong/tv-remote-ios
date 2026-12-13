@@ -1,0 +1,319 @@
+//
+//  GoogleTVLink.swift
+//  TVRemote
+//
+//  One TLS connection to the TV's remote service, carrying framed protobuf messages.
+//
+//  The TV's server certificate is self-signed and different on every set, so it is deliberately
+//  not verified — but it is not ignored either: pairing hashes the RSA numbers inside it, so the
+//  verify block captures it and hands the DER back before accepting. That is the only reason the
+//  block exists; a client that skipped verification entirely would pair with a TV whose numbers
+//  it could never read.
+//
+//  Two details decide whether keys feel instant:
+//
+//    * TCP_NODELAY. A key press is one small write followed by a wait for the TV to react;
+//      with Nagle's algorithm on, that write can sit for tens of milliseconds. The reference
+//      client gets this for free from asyncio's transports, and it is most of the difference
+//      between a measured 24 ms and a remote that feels slow.
+//    * Framing in both directions. Every message is a varint length followed by the body, and
+//      reads split wherever TCP likes, so the buffer has to hold partial messages.
+//
+
+import Foundation
+import Network
+import Security
+
+enum LinkError: LocalizedError, Equatable {
+    case timeout(String)
+    case refused(String)
+    case closed(String)
+    case unusable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .timeout(let detail):
+            return "No answer from the TV: \(detail)"
+        case .refused(let detail):
+            return "The TV refused the connection: \(detail)"
+        case .closed(let detail):
+            return "The connection to the TV closed: \(detail)"
+        case .unusable(let detail):
+            return "The connection cannot be used: \(detail)"
+        }
+    }
+}
+
+/// The messages that have arrived and not yet been taken.
+///
+/// A stream would be more idiomatic, but pairing is strictly one exchange at a time and every
+/// exchange needs its own deadline; a single-consumer queue with a resumable waiter states that
+/// contract directly, and a late timer simply finds no waiter and does nothing.
+final class MessageInbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [Data] = []
+    private var waiter: CheckedContinuation<Data, Error>?
+    private var failure: Error?
+
+    func push(_ message: Data) {
+        lock.lock()
+        if let waiter {
+            self.waiter = nil
+            lock.unlock()
+            waiter.resume(returning: message)
+        } else {
+            pending.append(message)
+            lock.unlock()
+        }
+    }
+
+    func fail(_ error: Error) {
+        lock.lock()
+        failure = error
+        let waiter = self.waiter
+        self.waiter = nil
+        lock.unlock()
+        waiter?.resume(throwing: error)
+    }
+
+    /// The next message, or an error when the connection ends or the deadline passes.
+    func next(timeout: TimeInterval) async throws -> Data {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            lock.lock()
+            if !pending.isEmpty {
+                let message = pending.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: message)
+                return
+            }
+            if let failure {
+                lock.unlock()
+                continuation.resume(throwing: failure)
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+            _ = after(timeout) { [weak self] in
+                self?.expire()
+            }
+        }
+    }
+
+    private func expire() {
+        lock.lock()
+        guard let waiter else {
+            lock.unlock()
+            return
+        }
+        self.waiter = nil
+        lock.unlock()
+        waiter.resume(throwing: LinkError.timeout("the TV did not answer in time"))
+    }
+}
+
+final class GoogleTVLink: @unchecked Sendable {
+    /// The TV answers every pairing step within ten seconds; anything far beyond that is a
+    /// stale connection, not a slow TV.
+    static let defaultTimeout: TimeInterval = 10
+
+    let host: String
+    let port: UInt16
+
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "dev.pi.tvremote.gtv.link")
+    private let lock = NSLock()
+    private let inbox = MessageInbox()
+
+    private var framer = ProtoFramer()
+    private var peerCertificate: Data?
+    private var isUp = false
+    private var closed = false
+    private var handshakeDone = false
+    private var readyContinuation: CheckedContinuation<Void, Error>?
+
+    /// Called once when the link stops, so the owner can surface it without polling.
+    var onClose: (@Sendable (Error?) -> Void)?
+
+    /// The TV's TLS server certificate, captured during the handshake. Pairing cannot compute
+    /// its secret without it.
+    var peerCertificateDER: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return peerCertificate
+    }
+
+    init(host: String, port: UInt16, identity: sec_identity_t) {
+        self.host = host
+        self.port = port
+
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] metadata, _, complete in
+            if let peer = sec_protocol_metadata_copy_peer_certificate(metadata) {
+                self?.remember(SecCertificateCopyData(sec_certificate_copy_ref(peer).takeRetainedValue()) as Data)
+            }
+            // Self-signed by construction: there is no authority to check it against, and the
+            // certificate's job is to carry the RSA numbers, not to prove an identity.
+            complete(true)
+        }, queue)
+
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        parameters.allowLocalEndpointReuse = true
+        // `UInt16` spans the whole port range, so the failable initialiser can only fail for a
+        // value this type cannot hold. Falling back to another port would dial the wrong service
+        // in silence, which is worse than the trap.
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            preconditionFailure("port \(port) is not representable as an endpoint port")
+        }
+        connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: parameters)
+    }
+
+    // MARK: - Lifecycle
+
+    /// Opens the connection and waits for TLS to be ready.
+    func open(timeout: TimeInterval = defaultTimeout) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            readyContinuation = continuation
+            lock.unlock()
+
+            connection.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.becomeReady()
+                    self.read()
+                case .failed(let error):
+                    self.fail(LinkError.refused(error.localizedDescription))
+                case .cancelled:
+                    self.fail(LinkError.closed("the TV closed the connection"))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            _ = after(timeout) { [weak self] in
+                self?.fail(LinkError.timeout("the handshake with the TV did not finish"))
+            }
+        }
+    }
+
+    func send(_ body: Data) async throws {
+        guard isOpen else { throw LinkError.unusable("the connection is not open") }
+        let framed = body.framed()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: framed, completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: LinkError.closed(error.localizedDescription))
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+    }
+
+    /// Whether the connection is up. Read through the lock because the state changes on the
+    /// link's own queue.
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isUp
+    }
+
+    /// The next message from the TV.
+    func receive(timeout: TimeInterval = defaultTimeout) async throws -> Data {
+        try await inbox.next(timeout: timeout)
+    }
+
+    /// Closes from our side. Deliberate: no error is reported to `onClose`, because nothing went
+    /// wrong.
+    func close() {
+        lock.lock()
+        let wasClosed = closed
+        closed = true
+        isUp = false
+        let continuation = readyContinuation
+        readyContinuation = nil
+        lock.unlock()
+
+        let reason = LinkError.closed("closed by the app")
+        continuation?.resume(throwing: reason)
+        if !wasClosed { inbox.fail(reason) }
+        connection.cancel()
+    }
+
+    // MARK: - Reading
+
+    private func read() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.deliver(data)
+            }
+            if let error {
+                self.fail(LinkError.closed(error.localizedDescription))
+                return
+            }
+            if isComplete {
+                self.fail(LinkError.closed("the TV hung up"))
+                return
+            }
+            self.read()
+        }
+    }
+
+    private func deliver(_ chunk: Data) {
+        framer.append(chunk)
+        while true {
+            do {
+                guard let message = try framer.next() else { return }
+                inbox.push(message)
+            } catch {
+                fail(error)
+                return
+            }
+        }
+    }
+
+    // MARK: - Settling
+
+    private func remember(_ certificate: Data) {
+        lock.lock()
+        peerCertificate = certificate
+        lock.unlock()
+    }
+
+    /// Finishes the handshake promise at most once.
+    private func becomeReady() {
+        lock.lock()
+        guard !handshakeDone, !closed else { lock.unlock(); return }
+        handshakeDone = true
+        isUp = true
+        let continuation = readyContinuation
+        readyContinuation = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    /// Tears the link down once and reports why. Everything after the first failure is a dead
+    /// connection, so it is cancelled rather than left to time out on its own.
+    private func fail(_ error: Error) {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        isUp = false
+        handshakeDone = true
+        let continuation = readyContinuation
+        readyContinuation = nil
+        lock.unlock()
+
+        continuation?.resume(throwing: error)
+        inbox.fail(error)
+        onClose?(error)
+        connection.cancel()
+    }
+}

@@ -1,0 +1,552 @@
+//
+//  GoogleTVRemote.swift
+//  TVRemote
+//
+//  The remote session: pair, connect, press, volume, power, launch.
+//
+//  One connection carries everything. The TV opens it by sending `remote_configure`, expects a
+//  matching answer, then sends `remote_start` — that is the moment the remote can accept input,
+//  and the point this class reports as ready. After that the connection is quiet except for a
+//  ping every five seconds and a report whenever volume, power or the foreground app changes, so
+//  a read loop runs for as long as the session lives and answers pings inline. Nothing else may
+//  read from the socket: pings and events are interleaved with no correlation between request
+//  and reply, so a second reader would swallow answers meant for the first.
+//
+//  Pairing is two calls and not one, because the TV splits it there on purpose: it prints the
+//  code after `configuration_ack` and then waits for the secret. A single call taking the code
+//  as an argument would have to show the code to the user *before* it had it, which is exactly
+//  the ordering that makes a pairing sheet awkward to write.
+//
+//  Two things are deliberately not here: text input and screenshots. Both exist in this protocol
+//  (IME and none respectively), but text goes over adb in this app because the TV's IME bridge
+//  stays claimed while a client holds the feature, and a remote that silently reconfigures the
+//  TV's keyboard is a worse neighbour than one that asks adb for it.
+//
+
+import Foundation
+
+// MARK: - Errors
+
+enum GoogleTVError: LocalizedError, Equatable {
+    case unreachable(String)
+    case needsPairing(String)
+    case unusableIdentity(String)
+    case timeout(String)
+    case closed(String)
+    case refused(String)
+    case unmappedKey(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unreachable(let detail):
+            return "No answer from the TV: \(detail)"
+        case .needsPairing(let detail):
+            return detail
+        case .unusableIdentity(let detail):
+            return "This iPhone cannot present its pairing identity: \(detail)"
+        case .timeout(let detail):
+            return detail
+        case .closed(let detail):
+            return detail
+        case .refused(let detail):
+            return detail
+        case .unmappedKey(let title):
+            return "The TV remote protocol has no code for \(title)"
+        }
+    }
+
+    /// Whether the fix is to pair, rather than to check the network.
+    var wantsPairing: Bool {
+        if case .needsPairing = self { return true }
+        return false
+    }
+}
+
+// MARK: - Updates
+
+/// What the session reports while it is open. Every case originates in a message from the TV,
+/// so nothing here can disagree with what is actually on the screen.
+enum GoogleTVUpdate: Equatable {
+    case power(Bool)
+    case volume(TVVolume)
+    case app(String)
+    case closed(String)
+}
+
+/// The volume moves the app can ask for.
+///
+/// These are key presses, not the protocol's `remote_set_volume_level` / `remote_adjust_volume_level`
+/// messages: this TV ignores both. Writing an absolute level is accepted without complaint and
+/// changes nothing (measured on the BRAVIA: level stayed at 5 after asking for 9 and for 8, with
+/// and without `volume_max`), and `RemoteAdjustVolumeLevel` has no fields at all in the service's
+/// own descriptor, so there is nothing to send. `VOLUME_UP`/`VOLUME_DOWN`/`VOLUME_MUTE` do work —
+/// 5→6, 6→5, and mute both ways — and are what the TV's own remote sends.
+enum VolumeAdjustment {
+    case raise
+    case lower
+    case mute
+
+    var keyCode: Int32 {
+        switch self {
+        case .raise: return AndroidKeyCode.number(for: "VOLUME_UP") ?? 24
+        case .lower: return AndroidKeyCode.number(for: "VOLUME_DOWN") ?? 25
+        case .mute: return AndroidKeyCode.number(for: "VOLUME_MUTE") ?? 164
+        }
+    }
+}
+
+// MARK: - Session
+
+final class GoogleTVRemote: @unchecked Sendable {
+    /// The remote-session port. Keys, volume, power and app links all live here.
+    static let apiPort: UInt16 = 6466
+    /// The pairing port, and the port that proves the TV is up when the api port refuses.
+    static let pairPort: UInt16 = 6467
+
+    /// How long the link may be silent before it is treated as dead. The TV pings every five
+    /// seconds whenever it has nothing else to say, so half a minute of silence is six missed
+    /// pings and a socket that only looks open.
+    static let idleTimeout: TimeInterval = 30
+
+    let host: String
+    let identity: ClientIdentity
+    /// The name the TV shows in its pairing dialog.
+    let clientName: String
+
+    private let lock = NSLock()
+    private var link: GoogleTVLink?
+    private var pairingLink: GoogleTVLink?
+    private var pump: Task<Void, Never>?
+
+    private var features = RemoteFeature.requested
+    private var device: TVRemoteDevice?
+    private var volume: TVVolume?
+    private var app: String?
+    private var powered: Bool?
+
+    init(host: String, identity: ClientIdentity, clientName: String = "TV Remote") {
+        self.host = host
+        self.identity = identity
+        self.clientName = clientName
+    }
+
+    // MARK: - Reported state
+
+    /// Called for everything the TV volunteers. Hop to the main actor here, not in the caller:
+    /// this arrives on the socket's queue.
+    var onUpdate: (@Sendable (GoogleTVUpdate) -> Void)?
+
+    var deviceInfo: TVRemoteDevice? {
+        lock.lock()
+        defer { lock.unlock() }
+        return device
+    }
+
+    var currentVolume: TVVolume? {
+        lock.lock()
+        defer { lock.unlock() }
+        return volume
+    }
+
+    var currentApp: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return app
+    }
+
+    /// Whether the TV says it is on. Nil until it has said anything.
+    var isPoweredOn: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return powered
+    }
+
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return link?.isOpen ?? false
+    }
+
+    // MARK: - Connecting
+
+    /// Opens the session and waits until the TV will accept keys.
+    ///
+    /// The wait ends on `remote_start`, not on the connection: a TLS handshake proves the TV
+    /// answered, and nothing more. Keys sent before that point are accepted by the socket and
+    /// ignored by the TV.
+    @discardableResult
+    func connect(timeout: TimeInterval = 10) async throws -> TVRemoteDevice {
+        close()
+        guard let tls = identity.tlsIdentity else {
+            throw GoogleTVError.unusableIdentity("the stored key and certificate could not be presented together")
+        }
+
+        let ready = Promise<TVRemoteDevice>()
+        let link = GoogleTVLink(host: host, port: Self.apiPort, identity: tls)
+        link.onClose = { [weak self, weak link] error in
+            guard let self, let link else { return }
+            let reason = self.message(for: error) ?? "the TV closed the session"
+            ready.settle(.failure(GoogleTVError.closed(reason)))
+            self.sessionEnded(reason, from: link)
+        }
+
+        lock.lock()
+        self.link = link
+        lock.unlock()
+
+        do {
+            try await link.open(timeout: timeout)
+        } catch {
+            link.close()
+            forget(link)
+            throw await classify(error)
+        }
+
+        startPump(link, ready: ready)
+        return try await ready.await(timeout: timeout,
+                                     or: GoogleTVError.timeout("The TV opened the session but never reported that it was ready."))
+    }
+
+    /// Whether the TV was unreachable, or simply does not recognise this iPhone.
+    ///
+    /// An unpaired client is turned away inside the TLS handshake, and what arrives at the
+    /// socket afterwards reads exactly like a dead host. The pair port is the discriminator: the
+    /// TV has to let an unpaired client complete a handshake there, or nobody could ever pair.
+    /// One extra handshake, only on the failure path, replaces a guess with an answer.
+    private func classify(_ error: Error) async -> GoogleTVError {
+        let detail = message(for: error) ?? "the connection failed"
+        guard let tls = identity.tlsIdentity else {
+            return .unusableIdentity(detail)
+        }
+        let probe = GoogleTVLink(host: host, port: Self.pairPort, identity: tls)
+        let answers: Bool
+        do {
+            try await probe.open(timeout: 4)
+            answers = true
+        } catch {
+            answers = false
+        }
+        probe.close()
+        return answers
+            ? .needsPairing("The TV is up but does not recognise this iPhone, so it needs to be paired: start pairing and enter the code the TV shows.")
+            : .unreachable(detail)
+    }
+
+    // MARK: - Reading
+
+    private func startPump(_ link: GoogleTVLink, ready: Promise<TVRemoteDevice>) {
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let body = try await link.receive(timeout: Self.idleTimeout)
+                    try await self.handle(try RemoteMessage.parse(body), on: link, ready: ready)
+                } catch {
+                    let reason = self.message(for: error) ?? "the session with the TV ended"
+                    ready.settle(.failure(GoogleTVError.closed(reason)))
+                    self.sessionEnded(reason, from: link)
+                    return
+                }
+            }
+        }
+        lock.lock()
+        pump = task
+        lock.unlock()
+    }
+
+    /// One message from the TV: answered where it needs an answer, reported where the app cares.
+    private func handle(_ event: RemoteEvent,
+                        on link: GoogleTVLink,
+                        ready: Promise<TVRemoteDevice>) async throws {
+        switch event {
+        case .configure(let supported, let device):
+            // The TV decides what this app may do; asking for more than it offers gets the
+            // whole handshake refused, so the answer is the intersection.
+            let granted = RemoteFeature(rawValue: supported.rawValue & RemoteFeature.requested.rawValue)
+            lock.lock()
+            features = granted
+            self.device = device
+            lock.unlock()
+            try await link.send(RemoteMessage.configure(granted))
+
+        case .setActive:
+            try await link.send(RemoteMessage.setActive(features))
+
+        case .pingRequest(let value):
+            try await link.send(RemoteMessage.pingResponse(val1: value))
+
+        case .volume(let level):
+            lock.lock()
+            volume = level
+            lock.unlock()
+            onUpdate?(.volume(level))
+
+        case .currentApp(let package, _, _):
+            lock.lock()
+            app = package
+            lock.unlock()
+            onUpdate?(.app(package))
+
+        case .start(let started):
+            lock.lock()
+            powered = started
+            let device = self.device
+            lock.unlock()
+            onUpdate?(.power(started))
+            if let device {
+                ready.settle(.success(device))
+            } else {
+                ready.settle(.failure(GoogleTVError.closed("the TV started the session without introducing itself")))
+            }
+
+        case .refused(let reason):
+            throw GoogleTVError.refused(reason)
+
+        case .unhandled:
+            break
+        }
+    }
+
+    /// Tears down once, whoever noticed first, and only if it is still the session in use.
+    ///
+    /// The link reports its own death and the read loop sees the same error a moment later;
+    /// without this check the app would show two failures for one disconnect.
+    private func sessionEnded(_ reason: String, from link: GoogleTVLink) {
+        lock.lock()
+        guard self.link === link else { lock.unlock(); return }
+        self.link = nil
+        let task = pump
+        pump = nil
+        lock.unlock()
+
+        task?.cancel()
+        link.close()
+        onUpdate?(.closed(reason))
+    }
+
+    private func forget(_ link: GoogleTVLink) {
+        lock.lock()
+        if self.link === link { self.link = nil }
+        lock.unlock()
+    }
+
+    // MARK: - Keys
+
+    func press(_ key: TVKey) async throws {
+        guard let code = key.remoteKeyCode else {
+            throw GoogleTVError.unmappedKey(key.title)
+        }
+        try await press(code: code)
+    }
+
+    func press(code: Int32, direction: RemoteDirection = .short) async throws {
+        try await send(RemoteMessage.key(code, direction: direction))
+    }
+
+    /// One step of volume, as a key press. The TV ignores the protocol's absolute set, so a step
+    /// is the only thing that actually moves the level — see `VolumeAdjustment`.
+    func adjustVolume(_ adjustment: VolumeAdjustment) async throws {
+        try await press(code: adjustment.keyCode)
+    }
+
+    // MARK: - Apps and power
+
+    /// Launches by application id, which the remote service reaches through the store's own
+    /// launch URL — the only form it accepts for a package it does not have a deep link for.
+    func launch(appID: String) async throws {
+        try await send(RemoteMessage.launch(appID))
+    }
+
+    /// Launches an app's own deep link, e.g. `https://watch.plex.tv/...`.
+    func launch(link: String, package: String? = nil) async throws {
+        try await send(RemoteMessage.appLink(link, package: package))
+    }
+
+    /// The power key toggles, which is all the protocol offers — there is no "on" field.
+    func togglePower() async throws {
+        try await press(code: AndroidKeyCode.number(for: "POWER") ?? 26)
+    }
+
+    // MARK: - Sending
+
+    private func send(_ body: Data) async throws {
+        guard let link = currentLink else {
+            throw GoogleTVError.closed("The session is not open.")
+        }
+        do {
+            try await link.send(body)
+        } catch {
+            let reason = message(for: error) ?? "the TV stopped accepting messages"
+            sessionEnded(reason, from: link)
+            throw GoogleTVError.closed(reason)
+        }
+    }
+
+    private var currentLink: GoogleTVLink? {
+        lock.lock()
+        defer { lock.unlock() }
+        return link
+    }
+
+    // MARK: - Pairing
+
+    /// Starts pairing and returns once the TV is showing a code.
+    ///
+    /// The session stays open afterwards: the TV holds it until the secret arrives, and closes
+    /// it if that takes longer than it is prepared to wait, so the code has to be entered on a
+    /// live connection rather than a new one.
+    func startPairing(timeout: TimeInterval = 10) async throws {
+        endPairing()
+        guard let tls = identity.tlsIdentity else {
+            throw GoogleTVError.unusableIdentity("the stored key and certificate could not be presented together")
+        }
+
+        let link = GoogleTVLink(host: host, port: Self.pairPort, identity: tls)
+        lock.lock()
+        pairingLink = link
+        lock.unlock()
+
+        do {
+            try await link.open(timeout: timeout)
+            try await link.send(PairingMessage.request(serviceName: "atvremote",
+                                                      clientName: clientName))
+            guard case .requestAck = try await exchange(link, timeout: timeout) else {
+                throw PairingError.unexpected("expected the TV to acknowledge the pairing request")
+            }
+            try await link.send(PairingMessage.options())
+            guard case .options = try await exchange(link, timeout: timeout) else {
+                throw PairingError.unexpected("expected the TV's encodings")
+            }
+            try await link.send(PairingMessage.configuration())
+            guard case .configurationAck = try await exchange(link, timeout: timeout) else {
+                throw PairingError.unexpected("expected the TV to accept the configuration")
+            }
+        } catch {
+            endPairing()
+            throw error
+        }
+    }
+
+    /// Proves the code and, on success, leaves the iPhone recognised by the TV.
+    ///
+    /// The digest is checked here before it is sent: the TV's proof is the same check in reverse,
+    /// and a code that fails it is a typo the TV would otherwise log as a failed attempt.
+    func finishPairing(code: PairingCode, timeout: TimeInterval = 10) async throws {
+        guard let link = currentPairingLink else {
+            throw GoogleTVError.closed("Pairing is not in progress, so there is no code to prove.")
+        }
+        guard let certificate = link.peerCertificateDER else {
+            throw GoogleTVError.closed("The TV's certificate never arrived, so its key cannot be checked against the code.")
+        }
+
+        let digest: Data
+        do {
+            let server = try X509Certificate.rsaNumbers(fromCertificateDER: certificate)
+            digest = try PairingSecret.verifiedDigest(code: code,
+                                                      client: identity.numbers,
+                                                      server: server)
+        } catch {
+            endPairing()
+            throw error
+        }
+
+        do {
+            try await link.send(PairingMessage.secret(digest))
+            guard case .secretAck = try await exchange(link, timeout: timeout) else {
+                throw PairingError.unexpected("the TV did not confirm the code")
+            }
+        } catch {
+            endPairing()
+            throw error
+        }
+        endPairing()
+    }
+
+    /// Abandons pairing, closing the connection the TV is waiting on. Safe to call always.
+    func endPairing() {
+        lock.lock()
+        let link = pairingLink
+        pairingLink = nil
+        lock.unlock()
+        link?.close()
+    }
+
+    var isPairing: Bool { currentPairingLink != nil }
+
+    private var currentPairingLink: GoogleTVLink? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pairingLink
+    }
+
+    private func exchange(_ link: GoogleTVLink, timeout: TimeInterval) async throws -> PairingEvent {
+        // A pairing step is answered by the TV itself, never by a person, so silence here is a
+        // broken session rather than a slow user.
+        try PairingMessage.parse(try await link.receive(timeout: timeout))
+    }
+
+    // MARK: - Closing
+
+    /// Closes the session. Deliberate, so nothing is reported as a failure.
+    func close() {
+        lock.lock()
+        let link = self.link
+        let task = pump
+        self.link = nil
+        pump = nil
+        device = nil
+        volume = nil
+        app = nil
+        powered = nil
+        features = RemoteFeature.requested
+        lock.unlock()
+
+        task?.cancel()
+        link?.close()
+        endPairing()
+    }
+
+    private func message(for error: Error?) -> String? {
+        guard let error else { return nil }
+        return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+}
+
+// MARK: - Promise
+
+/// A one-shot answer, from whoever sees it first to whoever is waiting.
+///
+/// `connect` waits for `remote_start` while the read loop is already running, so both sides can
+/// reach the same moment — the TV answers, or the socket dies, or the deadline passes. Whichever
+/// happens first wins; the rest are dropped instead of resuming the same continuation twice.
+private final class Promise<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var settled: Result<Value, Error>?
+    private var continuation: CheckedContinuation<Value, Error>?
+
+    func settle(_ result: Result<Value, Error>) {
+        lock.lock()
+        guard settled == nil else { lock.unlock(); return }
+        settled = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(with: result)
+    }
+
+    func await(timeout: TimeInterval, or error: Error) async throws -> Value {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Value, Error>) in
+            lock.lock()
+            if let settled {
+                lock.unlock()
+                continuation.resume(with: settled)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+            _ = after(timeout) { [weak self] in
+                self?.settle(.failure(error))
+            }
+        }
+    }
+}
