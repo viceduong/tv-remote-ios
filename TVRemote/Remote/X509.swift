@@ -195,18 +195,32 @@ enum DER {
 
     /// `YYMMDDHHMMSSZ` before 2050, `YYYYMMDDHHMMSSZ` after — UTCTime is a two-digit year and
     /// silently means the wrong century otherwise.
+    ///
+    /// Each field is padded on its own rather than through one `String(format:)` with six
+    /// placeholders. A format string is checked by nothing: the earlier version of this function
+    /// passed five arguments for six placeholders, so the sixth read one integer past the
+    /// arguments and stamped two bytes of garbage into the middle of the date. Fifteen-byte
+    /// UTCTime is not a time, so `SecCertificateCreateWithData` refused the whole certificate
+    /// and the app could not present an identity at all — and the TV's TLS stack would have
+    /// called it unreadable too. One padding helper makes that class of mistake impossible.
     static func time(_ date: Date) -> Data {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
         let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         let year = parts.year ?? 2000
-        let stamp = String(format: "%02d%02d%02d%02d%02d%02d",
-                           parts.month ?? 1, parts.day ?? 1,
-                           parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0)
-        if year < 2050 {
-            return element(DERTag.utcTime, Data(String(format: "%02d", year % 100).utf8) + Data(stamp.utf8) + Data("Z".utf8))
+
+        func padded(_ value: Int, width: Int) -> String {
+            let digits = String(value)
+            return String(repeating: "0", count: max(0, width - digits.count)) + digits
         }
-        return element(DERTag.generalizedTime, Data(String(format: "%04d", year).utf8) + Data(stamp.utf8) + Data("Z".utf8))
+
+        let stamp = padded(parts.month ?? 1, width: 2)
+            + padded(parts.day ?? 1, width: 2)
+            + padded(parts.hour ?? 0, width: 2)
+            + padded(parts.minute ?? 0, width: 2)
+            + padded(parts.second ?? 0, width: 2)
+        let text = (year < 2050 ? padded(year % 100, width: 2) : padded(year, width: 4)) + stamp + "Z"
+        return element(year < 2050 ? DERTag.utcTime : DERTag.generalizedTime, Data(text.utf8))
     }
 }
 

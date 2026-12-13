@@ -9,6 +9,7 @@
 //  certificate the real BRAVIA serves on port 6467.
 //
 
+import Security
 import XCTest
 @testable import TVRemote
 
@@ -158,6 +159,42 @@ final class X509Tests: XCTestCase {
         XCTAssertEqual(tbs.children[3], tbs.children[5])
         // The signature is carried verbatim in a BIT STRING with no unused bits.
         XCTAssertEqual(hexString(root.children[2].body), "00deadbeef")
+    }
+
+    /// The only test here that asks the question the phone actually asks at launch: are these
+    /// bytes a certificate? The reader in `X509.swift` is forgiving by design and the hand-checked
+    /// encodings only cover the writer's arithmetic, so a well-formed-looking but unparseable
+    /// certificate passed everything else. A fifteen-byte UTCTime — six format placeholders fed
+    /// five arguments — did exactly that, and `SecCertificateCreateWithData` answered nil, which
+    /// surfaced as "the TV would not be able to read the encoding" and left the app with no
+    /// identity to present.
+    func testTheSecurityFrameworkAcceptsTheCertificateItBuilds() throws {
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits as String: 2048,
+            kSecAttrIsPermanent as String: false,
+        ]
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+            throw XCTSkip("no RSA key on this platform: \(String(describing: error))")
+        }
+        let publicKeyDER = try XCTUnwrap(SecKeyCopyExternalRepresentation(key, &error) as Data?)
+
+        let certificate = try X509Certificate.makeSelfSigned(
+            commonName: "tvremote-ios",
+            publicKeyDER: publicKeyDER,
+            sign: { try RSASignature.sign($0, using: key) }
+        )
+
+        XCTAssertNotNil(SecCertificateCreateWithData(nil, certificate as CFData),
+                        "Security refused the certificate the app writes")
+
+        // The numbers read back out of it must be the key's own. A 2048-bit modulus has its top
+        // bit set, so this exercises the sign-bit pad on a real key rather than a stub.
+        let fromCertificate = try X509Certificate.rsaNumbers(fromCertificateDER: certificate)
+        let fromKey = try X509Certificate.rsaNumbers(fromPublicKeyDER: publicKeyDER)
+        XCTAssertEqual(fromCertificate.modulus, fromKey.modulus)
+        XCTAssertEqual(fromCertificate.exponent, fromKey.exponent)
     }
 
     func testCertificateRefusesAnEmptyCommonName() {
