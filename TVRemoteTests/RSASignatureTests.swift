@@ -53,15 +53,24 @@ final class RSASignatureTests: XCTestCase {
         XCTAssertTrue(RSASignature.verify(signature, over: message, using: publicKey))
     }
 
-    func testTheDigestShapeRefusesAMessage() throws {
-        // The trap, asserted rather than described: this is the -50. The digest shape wants the
-        // hash, so the message form is the one to ask for.
+    func testTheFallbackShapeSignsTheSameBytesAsTheMessageShape() throws {
+        // `RSASignature.sign` tries the message shape and falls back to the digest shape over
+        // SHA-256. The fallback is only safe because PKCS#1 v1.5 signs the digest, not the
+        // message, so both calls produce identical bytes — pinned here, because a future edit
+        // that made the two paths diverge would be invisible until a device refused a
+        // signature. Deliberately not asserted as "the digest shape rejects a message": on the
+        // simulator it happily pads and signs any short input, and on the phone it answers
+        // errSecParam (-50). The shapes' equivalence is the portable fact.
         let key = try makeKey()
+        let publicKey = try XCTUnwrap(SecKeyCopyPublicKey(key))
         let message = Data("tvremote-gtv-identity-probe".utf8)
 
-        XCTAssertNil(SecKeyCreateSignature(key, .rsaSignatureDigestPKCS1v15SHA256,
-                                           message as CFData, nil))
-        XCTAssertNotNil(SecKeyCreateSignature(key, .rsaSignatureDigestPKCS1v15SHA256,
-                                              Data(SHA256.hash(data: message)) as CFData, nil))
+        let viaMessage = try XCTUnwrap(SecKeyCreateSignature(
+            key, .rsaSignatureMessagePKCS1v15SHA256, message as CFData, nil))
+        let viaDigest = try XCTUnwrap(SecKeyCreateSignature(
+            key, .rsaSignatureDigestPKCS1v15SHA256, Data(SHA256.hash(data: message)) as CFData, nil))
+
+        XCTAssertEqual(viaMessage as Data, viaDigest as Data)
+        XCTAssertTrue(RSASignature.verify(viaDigest as Data, over: message, using: publicKey))
     }
 }

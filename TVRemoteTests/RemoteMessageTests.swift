@@ -28,10 +28,12 @@ final class RemoteMessageTests: XCTestCase {
     // MARK: - Outgoing
 
     func testConfigureReplyMatchesTheReferenceBytes() {
-        // code1 611, device_info (1, "1", "atvremote", "1.0.0").
+        // code1 611, device_info (unknown1 1, unknown2 "1", "atvremote", "1.0.0"). Model and
+        // vendor stay empty: the reference client sends neither, and both are strings, so an
+        // int32 written into field 1 would be a wire-type mismatch at the TV's parser.
         XCTAssertEqual(
             hexString(RemoteMessage.configure(.requested)),
-            "0a1d08e30412180a01311201312a0961747672656d6f74653205312e302e30"
+            "0a1c08e304121718012201312a0961747672656d6f74653205312e302e30"
         )
     }
 
@@ -45,9 +47,10 @@ final class RemoteMessageTests: XCTestCase {
     }
 
     func testLongPressUsesTheStartAndEndDirections() {
-        // A long press is two messages — start, then end — not one message with a flag.
-        XCTAssertEqual(hexString(RemoteMessage.key(23, direction: .startLong)), "5204081701")
-        XCTAssertEqual(hexString(RemoteMessage.key(23, direction: .endLong)), "5204081702")
+        // A long press is two messages — start, then end — not one message with a flag. Each
+        // carries both fields, so each is 0x5204 followed by 08 17 and then 10 01 / 10 02.
+        XCTAssertEqual(hexString(RemoteMessage.key(23, direction: .startLong)), "520408171001")
+        XCTAssertEqual(hexString(RemoteMessage.key(23, direction: .endLong)), "520408171002")
     }
 
     func testPingResponseEchoesTheChallenge() {
@@ -73,8 +76,10 @@ final class RemoteMessageTests: XCTestCase {
     // MARK: - Incoming, from the live TV
 
     func testParsesTheServerConfigure() throws {
+        // The mask is 0x4ef — 1263, which needs a two-byte varint (ef 09). Reading it as ef 04
+        // gives 623, so this byte pair is itself part of what the test checks.
         let event = try RemoteMessage.parse(hexData(
-            "0a5308ef04124e0a0e42524156494120344b20323031351204536f6e791801"
+            "0a5308ef09124e0a0e42524156494120344b20323031351204536f6e791801"
             + "2a24636f6d2e676f6f676c652e616e64726f69642e74762e72656d6f74652e73657276696365"
             + "320e372e30302e393939323335343935"
         ))

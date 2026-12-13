@@ -95,11 +95,13 @@ jobs:
           fi
 
           echo "simulator: $SIM_ID"
+          # No -quiet here on purpose: -quiet drops the per-assertion lines, and a suite that
+          # fails without saying which expectation failed costs a whole CI round trip to
+          # diagnose. The verbose log is the diagnosis.
           xcodebuild test \
             -project "$PROJECT" \
             -scheme "$SCHEME" \
             -destination "platform=iOS Simulator,id=$SIM_ID" \
-            -quiet \
             CODE_SIGNING_ALLOWED=NO
 
   build:

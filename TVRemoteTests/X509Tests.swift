@@ -186,15 +186,20 @@ final class X509Tests: XCTestCase {
             sign: { try RSASignature.sign($0, using: key) }
         )
 
-        XCTAssertNotNil(SecCertificateCreateWithData(nil, certificate as CFData),
-                        "Security refused the certificate the app writes")
+        // Security's parser is the only authority that matters here, and it answers with nil
+        // rather than a reason — so the failure carries the DER itself, which is what makes a
+        // rejection diagnosable from a CI log instead of from a round trip.
+        let parsed = SecCertificateCreateWithData(nil, certificate as CFData)
+        XCTAssertNotNil(parsed, "Security refused the certificate the app writes: \(hexString(certificate))")
 
         // The numbers read back out of it must be the key's own. A 2048-bit modulus has its top
         // bit set, so this exercises the sign-bit pad on a real key rather than a stub.
         let fromCertificate = try X509Certificate.rsaNumbers(fromCertificateDER: certificate)
         let fromKey = try X509Certificate.rsaNumbers(fromPublicKeyDER: publicKeyDER)
-        XCTAssertEqual(fromCertificate.modulus, fromKey.modulus)
-        XCTAssertEqual(fromCertificate.exponent, fromKey.exponent)
+        XCTAssertEqual(fromCertificate.modulus, fromKey.modulus,
+                       "the certificate carries a different modulus than the key that signed it")
+        XCTAssertEqual(fromCertificate.exponent, fromKey.exponent,
+                       "the certificate carries a different exponent than the key that signed it")
     }
 
     func testCertificateRefusesAnEmptyCommonName() {

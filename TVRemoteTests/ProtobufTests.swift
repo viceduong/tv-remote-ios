@@ -64,8 +64,9 @@ final class ProtobufTests: XCTestCase {
     // MARK: - Reader
 
     func testReaderReturnsFieldsInOrderAndSkipsUnknownNumbers() throws {
-        // field 1 varint 7, field 9 string "hi", field 2 varint 3.
-        let body = hexData("08071202686910" + "03")
+        // field 1 varint 7, field 9 string "hi", field 2 varint 3. Field 9's tag is 0x4a —
+        // 0x12 would be field 2, and the assertion below would be reading the wrong field.
+        let body = hexData("08074a0268691003")
         var reader = ProtoReader(body)
 
         let first = try XCTUnwrap(try reader.next())
@@ -111,16 +112,17 @@ final class ProtobufTests: XCTestCase {
     // MARK: - Framing
 
     func testFramerReassemblesAMessageSplitAcrossReads() throws {
+        let framed = hexData("520408171003").framed()
         var framer = ProtoFramer()
         // One byte at a time is the worst case TCP can hand us: the length prefix itself
-        // arrives split, which is the case a naive `read(count:)` gets wrong.
-        for byte in hexData("520408171003").framed() {
+        // arrives split, which is the case a naive `read(count:)` gets wrong. Every byte but
+        // the last must report "need more" rather than a short body — the last one completes
+        // the message, so it is fed separately.
+        for byte in framed.dropLast() {
             framer.append(Data([byte]))
-            // No message can be complete before its last byte, so every partial read must
-            // report "need more" rather than a short body.
-            let partial = try framer.next()
-            XCTAssertNil(partial)
+            XCTAssertNil(try framer.next())
         }
+        framer.append(Data([framed[framed.index(before: framed.endIndex)]]))
         let body = try framer.next()
         XCTAssertEqual(hexString(try XCTUnwrap(body)), "520408171003")
         let leftover = try framer.next()

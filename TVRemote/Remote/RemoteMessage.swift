@@ -100,11 +100,15 @@ enum RemoteMessage {
     /// The reply to the TV's configure: what we want, and who we are.
     ///
     /// `unknown1`/`unknown2` are not optional garnish — the TV stops the handshake when the
-    /// crossing configure lacks them, and the reference client hardcodes 1 and "1".
+    /// crossing configure lacks them, and the reference client hardcodes 1 and "1". They are
+    /// fields 3 and 4 of `RemoteDeviceInfo`, not 1 and 2: 1 is `model` and 2 is `vendor`, so
+    /// writing a varint into 1 puts a wire-type mismatch in front of the TV's parser instead of
+    /// an identity. `model` and `vendor` are left empty, as the reference client leaves them —
+    /// the TV does not use this side's name.
     static func configure(_ features: RemoteFeature) -> Data {
         var device = ProtoWriter()
-        device.uint32(1, 1)                      // unknown1
-        device.string(2, "1")                     // unknown2
+        device.int32(3, 1)                       // unknown1
+        device.string(4, "1")                     // unknown2
         device.string(5, "atvremote")             // package_name
         device.string(6, "1.0.0")                 // app_version
 

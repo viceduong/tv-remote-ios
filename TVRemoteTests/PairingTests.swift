@@ -37,25 +37,33 @@ final class PairingTests: XCTestCase {
 
     // MARK: - Secret
 
-    /// The oracle is the reference implementation's own arithmetic: SHA-256 over the integers,
-    /// each written as the minimal big-endian byte string, then the code's tail.
+    /// The oracle is the reference implementation's own arithmetic: SHA-256 over the four
+    /// integers, each written as the minimal big-endian byte string, then the code's tail.
+    /// The expected digests below were produced by an independent SHA-256 (Python's hashlib)
+    /// over the same concatenation, so a change to `PairingSecret.digest` cannot agree with
+    /// them by construction the way a self-generated constant would.
     func testDigestMatchesTheReferenceComputation() throws {
         let client = RSANumbers(modulus: hexData("c0ffee1234"), exponent: 65537)
         let server = RSANumbers(modulus: hexData("deadbeef5678"), exponent: 65537)
-        let code = try XCTUnwrap(PairingCode("AB34AB"))
+        let code = try XCTUnwrap(PairingCode("3934AB"))
 
         let digest = PairingSecret.digest(code: code, client: client, server: server)
-        XCTAssertEqual(hexString(digest), "abde3874e37d978dddbc4712f996b933a6de14cf94c7fd3196af52ead2f4641e")
-        // The first byte of a SHA-256 digest is 0xAB, which is exactly what the code claims.
+        XCTAssertEqual(hexString(digest), "395b7a91ddcf6e40e0bf2abb1ab0e25c31fdc8d3352deeedb66e176894e2a51e")
+        // The code's first two digits have to be the digest's first byte, which is why the code
+        // above is `39`, not something chosen by hand: the user reads it off the TV, and the TV
+        // picked it by computing this same digest.
+        XCTAssertEqual(code.checkByte, digest.first)
         XCTAssertNoThrow(try PairingSecret.verifiedDigest(code: code, client: client, server: server))
     }
 
-    func testATypoIsCaughtLocallyInsteadOfSpendingAnAttemptOnTheTV() throws {
+    func testTheWrongFirstTwoDigitsIsACodeMismatch() throws {
         let client = RSANumbers(modulus: hexData("c0ffee1234"), exponent: 65537)
         let server = RSANumbers(modulus: hexData("deadbeef5678"), exponent: 65537)
-        // Same tail, wrong first two digits: the digest is unchanged, the check fails.
-        let typo = try XCTUnwrap(PairingCode("1234AB"))
-        XCTAssertThrowsError(try PairingSecret.verifiedDigest(code: typo, client: client, server: server)) {
+        // Same tail as the test above, so the digest is unchanged and only the check byte
+        // differs. That is exactly the shape of a user typing the tail right and the first two
+        // digits wrong, and it must be caught here rather than spent on a TV attempt.
+        let wrongCheck = try XCTUnwrap(PairingCode("AB34AB"))
+        XCTAssertThrowsError(try PairingSecret.verifiedDigest(code: wrongCheck, client: client, server: server)) {
             XCTAssertEqual($0 as? PairingError, .codeMismatch)
         }
     }
