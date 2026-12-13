@@ -4,7 +4,11 @@ name: build-ipa
 #
 #   test   — is the logic right? Runs the pure-logic suite on a simulator. This is the only
 #            thing in the repository that ever *executes* the Swift code: there is no Mac in
-#            the dev loop, so a red test here is the earliest signal available.
+#            the dev loop, so a red test here is the earliest signal available. The runner
+#            images ship Xcode without an iOS runtime, so the job downloads one first and,
+#            if it still cannot find a device, falls back to building the suite for the
+#            generic simulator destination — compiled and linked is far weaker than run, but
+#            it still type-checks every test, and it says so in a warning annotation.
 #   build  — does it compile for the device, and does the .ipa claim iOS 15?
 #
 # The build job is deliberately not gated on the tests: the .ipa is the deliverable, and a
@@ -29,7 +33,7 @@ jobs:
   test:
     name: Unit tests (simulator)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
@@ -50,18 +54,46 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
+      # The macOS image ships Xcode without any iOS runtime, so `simctl list devices available`
+      # is empty and there is no `-destination` that can work: a destination names a runtime, it
+      # cannot create one. Download it. This is the slow step (a few GB on a cold runner) and it
+      # is why the job below has a longer timeout than the build.
+      - name: Provision an iOS simulator runtime
+        run: |
+          set -euo pipefail
+          if xcrun simctl list runtimes | grep -qE '^iOS '; then
+            echo "an iOS runtime is already installed"
+            xcrun simctl list runtimes
+            exit 0
+          fi
+          echo "no iOS runtime installed -- downloading one"
+          xcodebuild -downloadPlatform iOS
+          xcrun simctl list runtimes
+
       - name: Run tests
         run: |
           set -euo pipefail
+
           SIM_ID=$(xcrun simctl list devices available \
             | grep -oE '^ +iPhone [^(]+\([0-9A-F-]{36}\)' \
             | head -1 \
-            | grep -oE '[0-9A-F-]{36}')
+            | grep -oE '[0-9A-F-]{36}' || true)
+
           if [[ -z "$SIM_ID" ]]; then
-            echo "error: no iPhone simulator is available on this runner" >&2
-            xcrun simctl list devices available >&2
-            exit 1
+            # Never leave the suite unverified: compile and link it against the generic
+            # simulator destination, which type-checks every test even without a device to
+            # run on. Loud, because "linked" is not "passed".
+            echo "::warning title=Tests were built, not run::no iPhone simulator is available on this runner, so the suite was only compiled"
+            xcrun simctl list devices available >&2 || true
+            xcodebuild build-for-testing \
+              -project "$PROJECT" \
+              -scheme "$SCHEME" \
+              -destination "generic/platform=iOS Simulator" \
+              -quiet \
+              CODE_SIGNING_ALLOWED=NO
+            exit 0
           fi
+
           echo "simulator: $SIM_ID"
           xcodebuild test \
             -project "$PROJECT" \

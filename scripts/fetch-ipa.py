@@ -6,7 +6,14 @@
     ./scripts/fetch-ipa.py --sha b94f8af --branch main --out dist/TVRemote.ipa
 
 Waits for the run, follows it to completion, then downloads the `TVRemote-ipa` artifact and
-extracts `TVRemote.ipa` from it. Exits non-zero if the run failed or the artifact is missing.
+extracts `TVRemote.ipa` from it. Exits non-zero if the job that produced the artifact did not
+succeed, or if the artifact is missing.
+
+The gate is on that job, not on the run. A run's conclusion is the *and* of every job, and the
+simulator job fails for reasons a build cannot fix (no iOS runtime on a fresh runner), so
+gating on the run would withhold a good `.ipa` because a different job never got to work. A
+failing sibling job is reported as a note instead -- shipping ignores it, nobody is allowed
+to think the tests passed.
 
 The run is pinned to a commit (HEAD unless `--sha` says otherwise) rather than taking the
 newest. GitHub needs a few seconds to create a run for a push, so "newest run on the branch"
@@ -36,6 +43,7 @@ FIND_POLL_SECONDS = 10
 FIND_TIMEOUT_MINUTES = 3
 DEFAULT_TIMEOUT_MINUTES = 45
 ARTIFACT = "TVRemote-ipa"
+BUILD_JOB = "Unsigned .ipa"
 
 
 def die(message: str):
@@ -158,8 +166,12 @@ def find_run(api: GitHub, branch: str, sha: str | None) -> dict:
         time.sleep(FIND_POLL_SECONDS)
 
 
-def watch(api: GitHub, run_id: int, timeout_minutes: int) -> str:
-    """Follow the run, printing each job's status change. Returns the conclusion."""
+def jobs(api: GitHub, run_id: int) -> list[dict]:
+    return api.get(f"/actions/runs/{run_id}/jobs")["jobs"]
+
+
+def watch(api: GitHub, run_id: int, timeout_minutes: int) -> dict:
+    """Follow the run, printing each job's status change. Returns the finished run."""
     reported: dict[str, tuple] = {}
     deadline = time.time() + timeout_minutes * 60
 
@@ -179,11 +191,36 @@ def watch(api: GitHub, run_id: int, timeout_minutes: int) -> str:
 
         if run["status"] == "completed":
             print(f"run {run['conclusion']}  {run['html_url']}")
-            return run["conclusion"]
+            return run
 
         time.sleep(POLL_SECONDS)
 
     die(f"run {run_id} did not finish within {timeout_minutes} minutes")
+
+
+def gate(jobs_all: list[dict], required: str) -> None:
+    """Expose the artifact only when the job that produced it succeeded.
+
+    The run's own conclusion is the *and* of every job, and the simulator job is an
+    independent signal that fails for reasons the build cannot fix -- there is no iOS
+    runtime on the runner, so it never even compiles the tests. Gating on the run would
+    withhold a perfectly good .ipa because a different job never started work.
+    """
+
+    producer = next((job for job in jobs_all if job["name"] == required), None)
+    if producer is None:
+        die(f"no job named '{required}' in this run (jobs: {', '.join(j['name'] for j in jobs_all)})")
+    if producer["conclusion"] != "success":
+        die(f"the '{required}' job finished as {producer['conclusion']} -- no artifact to ship")
+
+    for job in jobs_all:
+        if job["name"] == required or job["conclusion"] in ("success", "skipped"):
+            continue
+        print(
+            f"note: '{job['name']}' finished as {job['conclusion']} -- this .ipa is that job's "
+            "unverified; run scripts/watch-ci.py for its log",
+            file=sys.stderr,
+        )
 
 
 def main() -> int:
@@ -195,6 +232,9 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=Path("dist/TVRemote.ipa"))
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_MINUTES, metavar="MINUTES")
     parser.add_argument("--no-watch", action="store_true", help="fail fast if the run is unfinished")
+    parser.add_argument(
+        "--job", default=BUILD_JOB, help=f"job that must succeed to ship its artifact (default: {BUILD_JOB})"
+    )
     args = parser.parse_args()
 
     api = GitHub(args.repo, github_token())
@@ -206,14 +246,12 @@ def main() -> int:
     if sha and not same_commit(run["head_sha"], sha):
         print(f"warning: this run built {run['head_sha'][:7]}, not {sha[:7]}", file=sys.stderr)
 
-    conclusion = run["conclusion"]
     if args.no_watch:
-        if conclusion != "success":
-            die(f"run is {conclusion or 'still running'}; drop --no-watch to wait for it")
+        if run["status"] != "completed":
+            die(f"run is {run['status']}; drop --no-watch to wait for it")
     else:
-        conclusion = watch(api, run_id, args.timeout)
-    if conclusion != "success":
-        die(f"the build job finished as {conclusion} -- the artifact is not worth shipping")
+        run = watch(api, run_id, args.timeout)
+    gate(jobs(api, run_id), args.job)
 
     artifacts = api.get(f"/actions/runs/{run_id}/artifacts")["artifacts"]
     artifact = next((a for a in artifacts if a["name"] == ARTIFACT), None)
