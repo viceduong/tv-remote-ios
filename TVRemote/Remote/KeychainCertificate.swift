@@ -19,6 +19,33 @@ import Foundation
 import Security
 
 enum KeychainCertificate {
+    /// Attributes that are ours to ask for, and the ones that must never appear here.
+    ///
+    /// A certificate add accepts the class, its own content-derived attributes and a label. The
+    /// key attributes — the application tag the private key carries, the key type, the key class —
+    /// belong to `kSecClassKey`, and putting one in this dictionary is the mistake this type
+    /// exists to make impossible. `KeychainCertificateTests` pins the line.
+    static func storeAttributes(_ certificate: SecCertificate, label: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrLabel as String: label,
+            kSecValueRef as String: certificate,
+        ]
+    }
+
+    /// What finds the certificate a previous run stored.
+    static func matchAttributes(label: String, returningRef: Bool) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassCertificate,
+            kSecAttrLabel as String: label,
+        ]
+        if returningRef {
+            query[kSecReturnRef as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+        }
+        return query
+    }
+
     /// Adds the certificate under `label`, replacing whatever that label already held.
     ///
     /// The label is cleared first rather than only checking for our own item: an identity query is
@@ -30,34 +57,20 @@ enum KeychainCertificate {
     /// a test can assert which status came back rather than only that something went wrong.
     static func store(_ certificate: SecCertificate, label: String) -> OSStatus {
         delete(label: label)
-        let attributes: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: label,
-            kSecValueRef as String: certificate,
-        ]
-        return SecItemAdd(attributes as CFDictionary, nil)
+        return SecItemAdd(storeAttributes(certificate, label: label) as CFDictionary, nil)
     }
 
     /// The certificate stored under `label`, or nil when there is none or it cannot be read.
     static func certificate(label: String) -> SecCertificate? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: label,
-            kSecReturnRef as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+        let query = matchAttributes(label: label, returningRef: true) as CFDictionary
+        guard SecItemCopyMatching(query, &item) == errSecSuccess,
               let item, CFGetTypeID(item) == SecCertificateGetTypeID()
         else { return nil }
         return (item as! SecCertificate)
     }
 
     static func delete(label: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrLabel as String: label,
-        ]
-        SecItemDelete(query as CFDictionary)
+        SecItemDelete(matchAttributes(label: label, returningRef: false) as CFDictionary)
     }
 }

@@ -2,13 +2,20 @@
 //  KeychainCertificateTests.swift
 //  TVRemoteTests
 //
-//  The certificate half of the pairing identity, asked of a real keychain.
+//  What a certificate add is allowed to say to the keychain.
 //
-//  This exists because the mistake it pins is silent. Handing `kSecAttrApplicationTag` — the
-//  handle that works for the private key — to a `kSecClassCertificate` add does not complain
-//  about an unknown argument; the keychain answers `errSecNoSuchAttr` (-25303), the app reports
-//  "the certificate could not be stored", throws the identity away, and every launch starts over.
-//  Nothing above this layer can tell that from a keychain that is merely busy.
+//  This suite tests attribute dictionaries rather than the keychain itself, and that is a limit
+//  worth naming: `TVRemoteTests` is a hostless unit-test bundle, so the `xctest` runner it lives
+//  in carries no application-identifier entitlement and every keychain call comes back
+//  `errSecMissingEntitlement` (-34018). A test that skipped there would read as coverage while
+//  covering nothing. What can be proven here is the contract that actually broke.
+//
+//  The mistake this pins is silent at every layer above the keychain. `kSecAttrApplicationTag`
+//  belongs to `kSecClassKey`; handing it to a `kSecClassCertificate` add is not rejected as a bad
+//  argument, it comes back as `errSecNoSuchAttr` (-25303), "The specified attribute does not
+//  exist". The app reported that as "the certificate could not be stored", threw the identity
+//  away, and regenerated the key on the next launch — which is indistinguishable, from outside,
+//  from a keychain that was merely busy.
 //
 
 import Security
@@ -16,67 +23,68 @@ import XCTest
 @testable import TVRemote
 
 final class KeychainCertificateTests: XCTestCase {
-    /// A label of its own, so the test never touches the identity the app has stored.
     private let label = "tvremote-ios-keychain-certificate-test"
 
-    override func setUp() {
-        super.setUp()
-        KeychainCertificate.delete(label: label)
+    /// Attributes that describe a key, and therefore cannot describe a certificate.
+    private let keyOnlyAttributes = [
+        kSecAttrApplicationTag,
+        kSecAttrKeyType,
+        kSecAttrKeyClass,
+        kSecAttrKeySizeInBits,
+        kSecPrivateKeyAttrs,
+        kSecPublicKeyAttrs,
+    ]
+
+    func testACertificateAddCarriesNoKeyOnlyAttribute() throws {
+        let attributes = KeychainCertificate.storeAttributes(try makeCertificate(), label: label)
+
+        for attribute in keyOnlyAttributes {
+            XCTAssertNil(attributes[attribute as String],
+                         "\(attribute) is a key attribute; the keychain answers errSecNoSuchAttr "
+                            + "for it on a certificate add")
+        }
     }
 
-    override func tearDown() {
-        KeychainCertificate.delete(label: label)
-        super.tearDown()
-    }
-
-    func testTheKeychainHoldsACertificateUnderItsLabelAndGivesItBack() throws {
+    func testTheAddIsACertificateWithALabelAndAValue() throws {
         let certificate = try makeCertificate()
+        let attributes = KeychainCertificate.storeAttributes(certificate, label: label)
 
-        let status = KeychainCertificate.store(certificate, label: label)
-        if status == errSecMissingEntitlement {
-            throw XCTSkip("this runner withholds keychain access: \(describe(status))")
-        }
-        XCTAssertEqual(status, errSecSuccess, describe(status))
-
-        let stored = try XCTUnwrap(KeychainCertificate.certificate(label: label),
-                                   "the keychain accepted the certificate but returns nothing for its label")
-        XCTAssertEqual(SecCertificateCopyData(stored) as Data,
-                       SecCertificateCopyData(certificate) as Data,
-                       "the certificate under the label is not the one that was stored")
+        XCTAssertEqual(attributes[kSecClass as String] as? String, kSecClassCertificate)
+        XCTAssertEqual(attributes[kSecAttrLabel as String] as? String, label)
+        let value = try XCTUnwrap(attributes[kSecValueRef as String] as? SecCertificate)
+        XCTAssertTrue(CFEqual(value, certificate),
+                      "the add must carry the certificate itself, not its bytes")
     }
 
-    /// Storing twice has to replace, not duplicate: the label is what an identity query is
-    /// answered by, so two certificates under it would make which one the TV sees a question.
-    func testStoringAgainReplacesTheCertificateRatherThanAddingASecond() throws {
-        let first = try makeCertificate()
-        let second = try makeCertificate()
-        guard KeychainCertificate.store(first, label: label) == errSecSuccess else {
-            throw XCTSkip("this runner withholds keychain access")
+    /// What a previous run stored is found by label: a certificate has no tag to look it up by,
+    /// and the label is also what an identity query is answered by.
+    func testTheLookupIsByLabelAndSaysWhatItWantsBack() {
+        let lookup = KeychainCertificate.matchAttributes(label: label, returningRef: true)
+
+        XCTAssertEqual(lookup[kSecClass as String] as? String, kSecClassCertificate)
+        XCTAssertEqual(lookup[kSecAttrLabel as String] as? String, label)
+        XCTAssertEqual(lookup[kSecReturnRef as String] as? Bool, true)
+        XCTAssertEqual(lookup[kSecMatchLimit as String] as? String, kSecMatchLimitOne)
+        for attribute in keyOnlyAttributes {
+            XCTAssertNil(lookup[attribute as String], "\(attribute) does not belong in a lookup")
         }
-
-        XCTAssertEqual(KeychainCertificate.store(second, label: label), errSecSuccess)
-
-        let stored = try XCTUnwrap(KeychainCertificate.certificate(label: label))
-        XCTAssertEqual(SecCertificateCopyData(stored) as Data,
-                       SecCertificateCopyData(second) as Data,
-                       "the label still answers with the first certificate")
     }
 
-    func testDeletingLeavesNothingUnderTheLabel() throws {
-        guard KeychainCertificate.store(try makeCertificate(), label: label) == errSecSuccess else {
-            throw XCTSkip("this runner withholds keychain access")
-        }
+    /// A delete that names a value would never match, so it takes the label alone — the same
+    /// query `store` runs before adding, which is what keeps one certificate under the label.
+    func testTheDeleteMatchesTheLabelWithoutAskingForTheItemBack() {
+        let deletion = KeychainCertificate.matchAttributes(label: label, returningRef: false)
 
-        KeychainCertificate.delete(label: label)
-
-        XCTAssertNil(KeychainCertificate.certificate(label: label))
+        XCTAssertEqual(deletion[kSecClass as String] as? String, kSecClassCertificate)
+        XCTAssertEqual(deletion[kSecAttrLabel as String] as? String, label)
+        XCTAssertNil(deletion[kSecReturnRef as String])
+        XCTAssertNil(deletion[kSecMatchLimit as String])
     }
 
     // MARK: - Fixture
 
-    /// A certificate shaped exactly like the app's: self-signed over a real 2048-bit RSA key,
-    /// built by the same encoder and signer, so the bytes the keychain is asked to hold here are
-    /// the bytes it will be asked to hold at launch.
+    /// A certificate built by the same encoder and signer the app uses. Creating one touches no
+    /// keychain — only storing it would — so this stays inside the hostless bundle.
     private func makeCertificate() throws -> SecCertificate {
         let attributes: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
@@ -94,10 +102,5 @@ final class KeychainCertificateTests: XCTestCase {
             try RSASignature.sign(tbs, using: key)
         }
         return try XCTUnwrap(SecCertificateCreateWithData(nil, der as CFData))
-    }
-
-    private func describe(_ status: OSStatus) -> String {
-        let words = SecCopyErrorMessageString(status, nil) as String? ?? "no description"
-        return "\(words) (\(status))"
     }
 }
