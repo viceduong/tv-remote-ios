@@ -5,6 +5,19 @@
 //  Everything the UI can do to the TV, in one place: connection lifecycle, key presses,
 //  app launching, Plex deep links, screenshots and the state readout.
 //
+//  Two transports, and the split between them is measured rather than assumed:
+//
+//    * The Google TV remote protocol (port 6466) is the primary session. Keys, volume and
+//      power go through it because it is the TV's own remote control channel: a key press is
+//      one small write, the TV answers in milliseconds, and nothing on the TV has to be
+//      authorised for it.
+//    * adb (port 5555) is an auxiliary session, opened only when something needs a shell:
+//      launching an app, a Plex deep link, a screenshot, the console, force-stop, and reading
+//      the MAC off the interface. It is deliberately not the front door — it needs Developer
+//      options and an approval dialog — but this 2015 BRAVIA refuses app links over the remote
+//      protocol (every attempt comes back as `remote_error`), so those commands truly have no
+//      other route.
+//
 //  Two behaviours are deliberate rather than incidental:
 //
 //    * Key presses are queued and paced. The TV is a 1.5 GB 2015 SoC; a finger mashing the
@@ -28,10 +41,31 @@ final class TVRemoteController: ObservableObject {
 
     // MARK: - Transport state
 
+    /// How far a connection attempt has got. Three waits, in order, and each one has a
+    /// different fix if it never ends.
+    enum Stage: Equatable {
+        case openingSocket
+        case handshaking
+        case waitingForTV
+    }
+
     enum Status: Equatable {
         case disconnected
-        case connecting(ADBConnectionStage)
+        case connecting(Stage)
+        /// The TV is up and answering, but does not recognise this iPhone's certificate. Only
+        /// pairing fixes it, so it is its own state rather than a failure.
+        case needsPairing(String)
         case connected
+        case failed(String)
+    }
+
+    /// The adb session's state, kept apart from `status` on purpose: the remote session is what
+    /// makes the app usable, and an aux session that is slow or refused must not take the keys
+    /// down with it.
+    enum AuxStatus: Equatable {
+        case idle
+        case opening
+        case ready
         case failed(String)
     }
 
@@ -47,7 +81,19 @@ final class TVRemoteController: ObservableObject {
     }
 
     @Published private(set) var status: Status = .disconnected
+    @Published private(set) var auxStatus: AuxStatus = .idle
     @Published private(set) var model: String?
+    /// What the TV says about its own volume. Arrives unsolicited, so it is always the level the
+    /// TV is actually at, not what this app last asked for.
+    @Published private(set) var volume: TVVolume?
+    /// The foreground app's package, as the TV reports it.
+    @Published private(set) var currentApp: String?
+    @Published private(set) var isPairing = false
+    @Published private(set) var isSubmittingCode = false
+    /// True once the TV has been asked for a code and is holding a pairing session open. The
+    /// code field is useless before this, because the TV only checks codes for a session it is
+    /// already holding.
+    @Published private(set) var pairingStarted = false
     @Published private(set) var state: TVCommands.State = .empty
     @Published private(set) var screenshot: UIImage?
     @Published private(set) var isCapturing = false
@@ -88,8 +134,11 @@ final class TVRemoteController: ObservableObject {
     private static let hostKey = "dev.pi.tvremote.host"
     private static let macKey = "dev.pi.tvremote.mac"
 
+    private var remote: GoogleTVRemote?
+    private var clientIdentity: ClientIdentity?
+    private var adbKey: ADBKey?
     private var device: ADBDevice?
-    private var identity: ADBKey?
+    private var auxTask: Task<ADBDevice, Error>?
     private var queuedKeys: [TVKey] = []
     private var isDrainingKeys = false
     private var connectTask: Task<Void, Never>?
@@ -103,13 +152,17 @@ final class TVRemoteController: ObservableObject {
 
     var isConnected: Bool { status == .connected }
 
+    /// Whether anything at all can accept a command. Keys need only the remote session; apps,
+    /// screenshots and the console open adb on demand.
+    var canCommand: Bool { isConnected }
+
     var statusText: String {
         switch status {
         case .disconnected: return "Not connected"
         case .connecting(.openingSocket): return "Opening socket…"
         case .connecting(.handshaking): return "Handshaking…"
-        case .connecting(.awaitingApprovalOnTV): return "Approve on the TV"
-        case .connecting(.connected): return "Connected"
+        case .connecting(.waitingForTV): return "Waiting for the TV…"
+        case .needsPairing: return "Needs pairing"
         case .connected: return model ?? "Connected"
         case .failed(let reason): return reason
         }
@@ -149,50 +202,84 @@ final class TVRemoteController: ObservableObject {
         await teardown()
         state = .empty
         model = nil
+        volume = nil
+        currentApp = nil
         status = .connecting(.openingSocket)
         connectFailure = nil
-        record("Connecting to \(address):\(TVDiscovery.adbPort)", kind: .info)
+        record("Connecting to \(address):\(GoogleTVRemote.apiPort)", kind: .info)
 
-        // The device reports from its own actor; these are read once, in order, if this throws.
         let notes = ConnectNotes()
 
         do {
-            let identity: ADBKey
-            if let existing = self.identity {
+            let identity: ClientIdentity
+            if let existing = self.clientIdentity {
                 identity = existing
             } else {
-                identity = try ADBKey.loadOrCreate(onNote: { note in
-                    notes.append(note)
-                })
-                self.identity = identity
+                identity = try ClientIdentity.loadOrCreate(onNote: { note in notes.append(note) })
+                self.clientIdentity = identity
             }
 
-            let device = try await ADBDevice.connect(
-                host: address,
-                key: identity,
-                onStage: { [weak self] stage in
-                    Task { @MainActor in self?.connectionStageChanged(stage) }
-                },
-                onNote: { note in
-                    notes.append(note)
-                },
-                onClose: { [weak self] error in
-                    Task { @MainActor in self?.connectionDied(error) }
-                })
+            let remote = GoogleTVRemote(host: address, identity: identity, clientName: "TV Remote")
+            remote.onUpdate = { [weak self] update in
+                Task { @MainActor in self?.apply(update) }
+            }
+            self.remote = remote
+            status = .connecting(.handshaking)
 
-            self.device = device
+            let info = try await remote.connect(onStage: { [weak self] stage in
+                Task { @MainActor in self?.stageChanged(stage) }
+            })
+
             status = .connected
-            let banner = await device.banner
-            model = Self.model(fromBanner: banner)
+            model = info.summary.isEmpty ? nil : info.summary
+            volume = remote.currentVolume
+            currentApp = remote.currentApp
             record(model.map { "Connected to \($0)" } ?? "Connected", kind: .info)
-            await refreshState()
-            await learnMAC()
+            // Only the remote session is required. The TV already told us what it is; the MAC
+            // and the state readout can wait until something actually needs a shell.
+            if !macAddress.isEmpty { Task { await self.learnMAC() } }
         } catch {
+            self.remote?.onUpdate = nil
+            self.remote = nil
+            if case GoogleTVError.needsPairing(let detail) = error {
+                status = .needsPairing(detail)
+                record(detail, kind: .error)
+                connectFailure = detail
+                return
+            }
             let failure = message(for: error)
             status = .failed(failure)
             let text = await describeConnectFailure(error, host: address, notes: notes)
             connectFailure = text
             record(text, kind: .error)
+        }
+    }
+
+    private func stageChanged(_ stage: ConnectStage) {
+        guard case .connecting = status else { return }
+        switch stage {
+        case .handshaking: status = .connecting(.handshaking)
+        case .waitingForTV: status = .connecting(.waitingForTV)
+        }
+    }
+
+    /// Everything the TV volunteers. The session hops to the main actor before calling this, so
+    /// touching published state here is safe.
+    private func apply(_ update: GoogleTVUpdate) {
+        switch update {
+        case .power(let on):
+            state.wakefulness = on ? TVCommands.awake : TVCommands.asleep
+            if on, case .failed = status { status = .connected }
+        case .volume(let level):
+            volume = level
+        case .app(let package):
+            currentApp = package
+            state.foreground = package
+        case .closed(let reason):
+            guard isConnected else { return }
+            queuedKeys.removeAll()
+            status = .failed(reason)
+            record("Session lost: \(reason)", kind: .error)
         }
     }
 
@@ -214,20 +301,12 @@ final class TVRemoteController: ObservableObject {
                                         verdict: verdict)
     }
 
-    private func connectionStageChanged(_ stage: ADBConnectionStage) {
-        guard case .connecting = status else { return }
-        status = .connecting(stage)
-        if stage == .awaitingApprovalOnTV {
-            record("Waiting for the TV's approval dialog", kind: .info)
-        }
-    }
-
     private func connectionDied(_ error: ADBError) {
         guard device != nil else { return }
         device = nil
-        queuedKeys.removeAll()
-        status = .failed(message(for: error))
-        record("Session lost: \(message(for: error))", kind: .error)
+        auxTask = nil
+        auxStatus = .failed(message(for: error))
+        record("Shell session lost: \(message(for: error))", kind: .error)
     }
 
     func disconnect() async {
@@ -241,9 +320,78 @@ final class TVRemoteController: ObservableObject {
     }
 
     private func teardown() async {
+        remote?.onUpdate = nil
+        remote?.close()
+        remote = nil
         if let device { await device.close() }
         device = nil
+        auxTask = nil
+        auxStatus = .idle
         queuedKeys.removeAll()
+        pairingStarted = false
+    }
+
+    // MARK: - The shell session
+
+    /// Opens the adb session if it is not already open, and returns whatever in-flight attempt is
+    /// already under way. Concurrent callers await one connection rather than racing three.
+    ///
+    /// This exists because the remote protocol cannot launch apps on this TV: measured against
+    /// the BRAVIA, every app-link launch comes back as `remote_error`, so app launching is a
+    /// shell command and the shell needs adb.
+    private func ensureADB() async -> ADBDevice? {
+        if let device { return device }
+        if let auxTask {
+            return (try? await auxTask.value)
+        }
+
+        let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty else { return nil }
+
+        // The key is loaded here, on the main actor, so the connecting task captures a value
+        // rather than this object.
+        let identity: ADBKey
+        do {
+            if let stored = adbKey {
+                identity = stored
+            } else {
+                identity = try ADBKey.loadOrCreate()
+                adbKey = identity
+            }
+        } catch {
+            auxStatus = .failed(message(for: error))
+            record("The shell session needs a key: \(message(for: error))", kind: .error)
+            return nil
+        }
+
+        auxStatus = .opening
+        let notes = ConnectNotes()
+        let task = Task<ADBDevice, Error> {
+            try await ADBDevice.connect(
+                host: address,
+                key: identity,
+                onStage: { _ in },
+                onNote: { note in notes.append(note) },
+                onClose: { [weak self] error in
+                    Task { @MainActor in self?.connectionDied(error) }
+                })
+        }
+        auxTask = task
+
+        do {
+            let opened = try await task.value
+            device = opened
+            auxStatus = .ready
+            auxTask = nil
+            record("Shell session open on \(address):\(TVDiscovery.adbPort)", kind: .info)
+            return opened
+        } catch {
+            auxTask = nil
+            auxStatus = .failed(message(for: error))
+            let text = await describeConnectFailure(error, host: address, notes: notes)
+            record("The shell session could not open. \(text)", kind: .error)
+            return nil
+        }
     }
 
     // MARK: - Keys
@@ -265,13 +413,13 @@ final class TVRemoteController: ObservableObject {
     private func drainKeys() async {
         defer { isDrainingKeys = false }
         while !queuedKeys.isEmpty {
-            guard let device, isConnected else {
+            guard let remote, isConnected else {
                 queuedKeys.removeAll()
                 return
             }
             let key = queuedKeys.removeFirst()
             do {
-                _ = try await device.shell(TVCommands.keyEvent(key))
+                try await remote.press(key)
                 record(key.title, kind: .command)
             } catch {
                 queuedKeys.removeAll()
@@ -286,7 +434,7 @@ final class TVRemoteController: ObservableObject {
     // MARK: - Text
 
     func sendText(_ text: String) async {
-        guard let device, isConnected, !text.isEmpty else { return }
+        guard let device = await ensureADB(), !text.isEmpty else { return }
         do {
             _ = try await device.shell(TVCommands.text(text))
             record("Typed \"\(text)\"", kind: .command)
@@ -297,8 +445,11 @@ final class TVRemoteController: ObservableObject {
 
     // MARK: - Apps
 
+    /// App launches go over adb, not the remote protocol: this TV answers every app link with
+    /// `remote_error` (four forms tried against the 2015 BRAVIA), so the shell is the only route
+    /// that actually starts anything.
     func launch(_ app: TVApp) async {
-        guard let device, isConnected else { return }
+        guard let device = await ensureADB() else { return }
         do {
             let output = try await device.shell(TVCommands.launch(app.package))
             // `monkey` reports "No activities found" on stdout and still exits 0.
@@ -314,7 +465,7 @@ final class TVRemoteController: ObservableObject {
     }
 
     func openPlex(source: PlexSource, tab: PlexTab) async {
-        guard let device, isConnected else { return }
+        guard let device = await ensureADB() else { return }
         do {
             _ = try await device.shell(
                 TVCommands.open(uri: PlexLink.uri(source: source, tab: tab),
@@ -327,7 +478,7 @@ final class TVRemoteController: ObservableObject {
     }
 
     func forceStop(_ app: TVApp) async {
-        guard let device, isConnected else { return }
+        guard let device = await ensureADB() else { return }
         do {
             _ = try await device.shell(TVCommands.forceStop(app.package))
             record("Force-stopped \(app.name)", kind: .command)
@@ -340,7 +491,7 @@ final class TVRemoteController: ObservableObject {
     // MARK: - Power
 
     func wake() async {
-        await send(TVCommands.keyEvent(.wake), label: "Wake")
+        await sendKey(.wake, label: "Wake")
     }
 
     /// Wake a sleeping TV over the network, as its own step. Unlike `wake()` this needs
@@ -398,21 +549,57 @@ final class TVRemoteController: ObservableObject {
     }
 
     func sleep() async {
-        await send(TVCommands.keyEvent(.sleep), label: "Sleep")
+        await sendKey(.sleep, label: "Sleep")
+    }
+
+    /// Wakes the TV by key code over the open session. The protocol has no "on" field — the power
+    /// key toggles — so a dedicated WAKE key code (224) is used instead, which does not toggle a
+    /// TV that is already on.
+    private func sendKey(_ key: TVKey, label: String) async {
+        guard let remote, isConnected else { return }
+        do {
+            try await remote.press(key)
+            record(label, kind: .command)
+        } catch {
+            fail(error)
+        }
     }
 
     /// The documented repair for Plex losing HTTPS after a power cut resets the clock.
     func resyncClock() async {
-        await send(TVCommands.resyncClock, label: "Re-synced the TV clock")
+        guard let device = await ensureADB() else { return }
+        do {
+            _ = try await device.shell(TVCommands.resyncClock)
+            record("Re-synced the TV clock", kind: .command)
+        } catch {
+            fail(error)
+        }
     }
 
     // MARK: - State
 
+    /// Reads what the TV is doing.
+    ///
+    /// The remote session already knows the two things worth showing — the foreground package and
+    /// whether the TV is awake — so the readout fills without a shell. The wider `dumpsys` view
+    /// (playback state) exists only in adb's answer, so the shell is opened *after* the readout is
+    /// already usable, and a refused shell leaves the remote's answer standing instead of blanking
+    /// the card.
     func refreshState() async {
-        guard let device, isConnected else { return }
+        var fresh = TVCommands.State.empty
+        if let remote, isConnected {
+            fresh.foreground = remote.currentApp
+            fresh.wakefulness = remote.isPoweredOn ? TVCommands.awake : TVCommands.asleep
+        }
+        state = fresh
+
+        guard let device = await ensureADB() else { return }
         do {
-            let output = try await device.shell(TVCommands.stateDump)
-            state = TVCommands.parseState(output)
+            let shell = TVCommands.parseState(try await device.shell(TVCommands.stateDump))
+            fresh.foreground = shell.foreground ?? fresh.foreground
+            fresh.wakefulness = shell.wakefulness ?? fresh.wakefulness
+            fresh.playback = shell.playback ?? fresh.playback
+            state = fresh
         } catch {
             fail(error)
         }
@@ -422,7 +609,7 @@ final class TVRemoteController: ObservableObject {
     /// interface from the TV itself once connected, so the field only needs typing when
     /// the TV was never connected to. Best-effort: a failure leaves the stored address be.
     private func learnMAC() async {
-        guard let device, isConnected else { return }
+        guard let device = await ensureADB() else { return }
         for interface in ["eth0", "wlan0"] {
             guard let output = try? await device.shell("cat /sys/class/net/\(interface)/address") else { continue }
             let candidates = [output] + output.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -439,11 +626,12 @@ final class TVRemoteController: ObservableObject {
     }
 
     func refreshScreenshot() async {
-        guard let device, isConnected, !isCapturing else { return }
+        guard !isCapturing else { return }
         isCapturing = true
         defer { isCapturing = false }
         let started = Date()
         do {
+            guard let device = await ensureADB() else { return }
             let png = try await device.screenshot()
             guard let image = UIImage(data: png) else {
                 throw ADBError.deviceError("the TV sent an image the phone could not read")
@@ -460,10 +648,10 @@ final class TVRemoteController: ObservableObject {
     /// Escape hatch: anything not worth a button, typed straight into `adb shell`.
     @discardableResult
     func run(_ command: String) async -> String? {
-        guard let device, isConnected else { return nil }
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         record("$ \(trimmed)", kind: .command)
+        guard let device = await ensureADB() else { return nil }
         do {
             return try await device.shell(trimmed, timeout: 60)
         } catch {
@@ -606,18 +794,80 @@ final class TVRemoteController: ObservableObject {
         isProbing = false
     }
 
-    // MARK: - Helpers
+    // MARK: - Pairing
 
-    private func send(_ command: String, label: String) async {
-        guard let device, isConnected else { return }
+    /// Asks the TV to show a code. The session stays open afterwards — the TV holds it until the
+    /// secret arrives, so the code has to be typed on a live connection.
+    func startPairing() async {
+        guard !isPairing else { return }
+        let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty else {
+            status = .failed("Enter the TV's address, or scan for it")
+            return
+        }
+
+        isPairing = true
+        pairingStarted = false
+        defer { isPairing = false }
+
         do {
-            _ = try await device.shell(command)
-            record(label, kind: .command)
-            await refreshState()
+            let identity: ClientIdentity
+            if let existing = clientIdentity {
+                identity = existing
+            } else {
+                identity = try ClientIdentity.loadOrCreate()
+                clientIdentity = identity
+            }
+            let remote = self.remote ?? GoogleTVRemote(host: address, identity: identity,
+                                                      clientName: "TV Remote")
+            self.remote = remote
+            try await remote.startPairing()
+            pairingStarted = true
+            status = .needsPairing("Enter the code the TV is showing.")
+            record("The TV is showing a pairing code — type it in", kind: .info)
         } catch {
-            fail(error)
+            record("Pairing could not start: \(message(for: error))", kind: .error)
         }
     }
+
+    /// Sends the code, and on success reconnects so the remote session is the paired one.
+    func submitPairingCode(_ text: String) async {
+        guard let remote else { return }
+        // The TV shows six hex characters. Anything else is a typo worth naming before the code
+        // is turned into a digest, because a failed attempt makes the TV slow the next one down.
+        guard let code = PairingCode(text) else {
+            record("A pairing code is six characters, like ABC123. The TV is showing one.",
+                   kind: .error)
+            return
+        }
+        isSubmittingCode = true
+        defer { isSubmittingCode = false }
+        do {
+            try await remote.finishPairing(code: code)
+            pairingStarted = false
+            record("Paired with the TV", kind: .info)
+            remote.endPairing()
+            self.remote = nil
+            connect(to: host)
+        } catch {
+            // The TV delays pairing after repeated wrong codes, so a mismatch is worth naming as
+            // a typo rather than as a failure of the TV.
+            record(message(for: error), kind: .error)
+            connectFailure = message(for: error)
+        }
+    }
+
+    func cancelPairing() {
+        remote?.endPairing()
+        isPairing = false
+        pairingStarted = false
+        if case .needsPairing = status {
+            status = .failed("Pairing was cancelled — the TV will not accept keys from this iPhone "
+                             + "until it is paired.")
+        }
+    }
+
+    // MARK: - Helpers
 
     private func fail(_ error: Error) {
         record(message(for: error), kind: .error)
@@ -635,17 +885,16 @@ final class TVRemoteController: ObservableObject {
     private static func lastOctet(_ host: String) -> Int {
         Int(host.split(separator: ".").last ?? "0") ?? 0
     }
-
-    private static func model(fromBanner banner: String) -> String? {
-        guard let range = banner.range(of: "ro.product.model=") else { return nil }
-        let value = banner[range.upperBound...].prefix { $0 != ";" && $0 != "\0" }
-        return value.isEmpty ? nil : String(value)
-    }
 }
 
 extension TVRemoteController.Status {
-    var stage: ADBConnectionStage? {
+    var stage: TVRemoteController.Stage? {
         if case .connecting(let stage) = self { return stage }
         return nil
+    }
+
+    var wantsPairing: Bool {
+        if case .needsPairing = self { return true }
+        return false
     }
 }

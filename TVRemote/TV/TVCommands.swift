@@ -80,6 +80,11 @@ enum TVCommands {
         static let empty = State(foreground: nil, wakefulness: nil, playback: nil)
     }
 
+    /// The two `mWakefulness=` values that matter, so the remote session and the shell agree on
+    /// the words. The TV's own dump uses these spellings.
+    static let awake = "Awake"
+    static let asleep = "Asleep"
+
     /// Re-syncing the clock is the documented fix for Plex losing HTTPS after a power cut.
     static let resyncClock = "settings put global auto_time 0; settings put global auto_time 1"
 

@@ -147,13 +147,26 @@ struct RemotePad: View {
 
     private var volumeRow: some View {
         SectionCard("Volume") {
-            HStack(spacing: 12) {
-                HoldKey(.volumeDown, controller: controller, diameter: 54)
-                HoldKey(.volumeMute, controller: controller, diameter: 54)
-                HoldKey(.volumeUp, controller: controller, diameter: 54)
+            VStack(spacing: 6) {
+                HStack(spacing: 12) {
+                    HoldKey(.volumeDown, controller: controller, diameter: 54)
+                    HoldKey(.volumeMute, controller: controller, diameter: 54)
+                    HoldKey(.volumeUp, controller: controller, diameter: 54)
+                }
+                // The level is the TV's own report, not a local guess: the keys carry no value, so
+                // the only trustworthy number is the one that arrives unsolicited afterwards.
+                Text(volumeLabel)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Theme.secondaryText)
             }
             .frame(maxWidth: .infinity)
         }
+    }
+
+    private var volumeLabel: String {
+        guard let volume = controller.volume else { return "Level reported by the TV" }
+        return volume.muted ? "Muted · \(volume.level)/\(volume.max)"
+                            : "Volume \(volume.level)/\(volume.max)"
     }
 
     private var powerRow: some View {

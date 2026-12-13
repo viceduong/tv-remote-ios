@@ -4,9 +4,11 @@
 //
 //  Where the TV is chosen. The address is DHCP, so there are three ways in: type what the TV
 //  reports under Settings ▸ Device ▸ Network, probe one address to find out exactly what is
-//  wrong with it, or let discovery find it (Bonjour first, then a /24 sweep). Nothing here
-//  prompts the TV — the approval dialog only appears once a public key has been sent, which
-//  only a real connect does.
+//  wrong with it, or let discovery find it (Bonjour first, then a /24 sweep).
+//
+//  Two things here touch the TV and both are explicit presses: waking sends a magic packet, and
+//  pairing asks the TV to put six characters on screen. A connect asks for nothing — the remote
+//  session either handshakes with the stored identity or it does not.
 //
 
 import SwiftUI
@@ -16,6 +18,7 @@ struct ConnectSheet: View {
     @ObservedObject var controller: TVRemoteController
 
     @State private var address = ""
+    @State private var code = ""
     @FocusState private var isEditing: Bool
     @Environment(\.dismiss) private var dismiss
 
@@ -26,6 +29,7 @@ struct ConnectSheet: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 14) {
                     addressCard
+                    if controller.status.wantsPairing || controller.pairingStarted { pairingCard }
                     wakeCard
                     if let block = controller.scanBlock { permissionCard(block) }
                     scanCard
@@ -128,6 +132,68 @@ struct ConnectSheet: View {
                 }
             }
         }
+    }
+
+    /// Pairing is the one step the TV has to witness: it holds a session open, puts six
+    /// characters on screen, and accepts them once. Shown whenever the TV has refused this
+    /// iPhone, so the fix sits where the refusal is read.
+    ///
+    /// Two presses rather than one because they answer different questions — "ask the TV" and
+    /// "send what it showed" — and the TV only checks a code against a session it is already
+    /// holding, so sending one first would be silently wrong.
+    private var pairingCard: some View {
+        SectionCard("Pair with the TV") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Press Pair and the TV shows six characters. Type them here within a minute "
+                     + "or so, before the TV gives up on the code.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                TextField("ABC123", text: $code)
+                    .textFieldStyle(.plain)
+                    .font(.system(.title3, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.white)
+                    .keyboardType(.asciiCapable)
+                    .autocapitalization(.allCharacters)
+                    .autocorrectionDisabled()
+                    .onSubmit { submitCode() }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black.opacity(0.30)))
+
+                HStack(spacing: 10) {
+                    ActionButton(title: controller.pairingStarted ? "Pair again" : "Pair",
+                                 symbol: "number",
+                                 tint: Theme.surface,
+                                 isEnabled: !controller.isPairing,
+                                 isBusy: controller.isPairing) {
+                        isEditing = false
+                        Task { await controller.startPairing() }
+                    }
+                    ActionButton(title: controller.isSubmittingCode ? "Sending…" : "Send the code",
+                                 symbol: "checkmark",
+                                 isEnabled: controller.pairingStarted && !controller.isSubmittingCode,
+                                 isBusy: controller.isSubmittingCode) {
+                        submitCode()
+                    }
+                }
+
+                ActionButton(title: "Cancel pairing", symbol: "xmark", tint: Theme.surface) {
+                    isEditing = false
+                    controller.cancelPairing()
+                }
+            }
+        }
+    }
+
+    private func submitCode() {
+        let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        isEditing = false
+        Task { await controller.submitPairingCode(value) }
+        code = ""
     }
 
     /// Waking is its own step rather than a side effect of scanning. A TV in standby
@@ -325,6 +391,10 @@ struct ConnectSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("The TV shows an “Allow USB debugging” dialog the first time. Accept it with "
                      + "the Sony remote and tick “Always allow” — the key is remembered.")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryText)
+                Text("If the TV says it does not recognise this iPhone, use Pair above: the code "
+                     + "the TV puts on screen is what authorises this app for keys and volume.")
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
                 Text("Enable it on the TV first: Settings ▸ Device ▸ About ▸ tap Build five times, "

@@ -16,7 +16,7 @@ final class X509Tests: XCTestCase {
 
     /// The certificate the BRAVIA actually serves on port 6467, captured live. Its subject packs
     /// the whole model string and device id into one CN, and it is self-signed with an empty
-    /// signature — the link accepts it unconditionally and reads the pairing numbers out of it
+    /// signature â€” the link accepts it unconditionally and reads the pairing numbers out of it
     /// instead of verifying it. Note that the trailing `59eb1d013401201` is a 15-hex-character
     /// device id, not a MAC, so Wake-on-LAN still needs the address from adb or the user.
     private static let braviaCertificate = hexData(

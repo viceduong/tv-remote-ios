@@ -97,6 +97,13 @@ enum VolumeAdjustment {
 
 // MARK: - Session
 
+/// The two waits `connect` can be sitting in when it is slow, so a screen can say which one.
+/// The TLS handshake proves the TV answered; the second wait is the TV saying it will take keys.
+enum ConnectStage: Sendable, Equatable {
+    case handshaking
+    case waitingForTV
+}
+
 final class GoogleTVRemote: @unchecked Sendable {
     /// The remote-session port. Keys, volume, power and app links all live here.
     static let apiPort: UInt16 = 6466
@@ -175,7 +182,8 @@ final class GoogleTVRemote: @unchecked Sendable {
     /// answered, and nothing more. Keys sent before that point are accepted by the socket and
     /// ignored by the TV.
     @discardableResult
-    func connect(timeout: TimeInterval = 10) async throws -> TVRemoteDevice {
+    func connect(timeout: TimeInterval = 10,
+                 onStage: (@Sendable (ConnectStage) -> Void)? = nil) async throws -> TVRemoteDevice {
         close()
         guard let tls = identity.tlsIdentity else {
             throw GoogleTVError.unusableIdentity("the stored key and certificate could not be presented together")
@@ -202,6 +210,7 @@ final class GoogleTVRemote: @unchecked Sendable {
             throw await classify(error)
         }
 
+        onStage?(.waitingForTV)
         startPump(link, ready: ready)
         return try await ready.await(timeout: timeout,
                                      or: GoogleTVError.timeout("The TV opened the session but never reported that it was ready."))

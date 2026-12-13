@@ -196,6 +196,7 @@ struct StatusPill: View {
     private var color: Color {
         switch status {
         case .connected: return Theme.success
+        case .needsPairing: return Theme.warning
         case .connecting(_): return Theme.warning
         case .failed: return Theme.danger
         case .disconnected: return Theme.secondaryText
