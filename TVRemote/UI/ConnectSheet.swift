@@ -374,7 +374,7 @@ struct ConnectSheet: View {
                         .textSelection(.enabled)
                     HStack(spacing: 10) {
                         ActionButton(title: "Copy", symbol: "doc.on.doc", tint: Theme.surface) {
-                            UIPasteboard.general.string = failure
+                            UIPasteboard.general.string = failure + "\n\n" + AppBuild.report
                             Haptics.tap()
                         }
                         Text(AppBuild.stamp)

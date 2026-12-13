@@ -63,6 +63,15 @@ enum AppBuild {
         guard let build, !build.isEmpty, build != "1" else { return "local build" }
         return "commit \(build)"
     }
+
+    /// What a report ends with, so a pasted failure can never again be ambiguous about which
+    /// build produced it. The Copy button used to carry the failure alone, and a report quoting
+    /// wording from a build two commits old reads exactly like a fresh one — which turns a fixed
+    /// bug into an apparently live one.
+    static var report: String {
+        let system = UIDevice.current.systemName + " " + UIDevice.current.systemVersion
+        return "\(stamp) · \(system)"
+    }
 }
 
 struct PressableStyle: ButtonStyle {
