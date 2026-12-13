@@ -28,7 +28,7 @@ import Foundation
 
 /// Builds one protobuf message body. Field numbers are the protocol's, not an index.
 struct ProtoWriter {
-    private(set) var bytes: Data = []
+    private(set) var bytes = Data()
 
     var isEmpty: Bool { bytes.isEmpty }
 

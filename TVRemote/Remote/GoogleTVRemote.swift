@@ -354,7 +354,7 @@ final class GoogleTVRemote: @unchecked Sendable {
     /// Launches by application id, which the remote service reaches through the store's own
     /// launch URL — the only form it accepts for a package it does not have a deep link for.
     func launch(appID: String) async throws {
-        try await send(RemoteMessage.launch(appID))
+        try await send(RemoteMessage.launch(appID: appID))
     }
 
     /// Launches an app's own deep link, e.g. `https://watch.plex.tv/...`.

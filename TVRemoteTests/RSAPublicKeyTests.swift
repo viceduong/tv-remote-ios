@@ -93,7 +93,7 @@ final class RSAPublicKeyTests: XCTestCase {
             derInteger(modulus),
             derInteger(hexData("010001")),
         ])
-        let parts = try DER.rsaPublicKey(from: der)
+        let parts = try AndroidRSAPublicKey.publicKey(fromDER: der)
         XCTAssertEqual(parts.modulus, modulus)
         XCTAssertEqual(parts.exponent, 65537)
     }
@@ -101,7 +101,7 @@ final class RSAPublicKeyTests: XCTestCase {
     func testDERRejectsAKeyThatIsTooLarge() {
         let tooBig = Data(repeating: 0xFF, count: 300)
         let der = derSequence([derInteger(tooBig), derInteger(hexData("010001"))])
-        XCTAssertThrowsError(try DER.rsaPublicKey(from: der))
+        XCTAssertThrowsError(try AndroidRSAPublicKey.publicKey(fromDER: der))
     }
 
     private func derSequence(_ fields: [Data]) -> Data {

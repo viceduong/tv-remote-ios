@@ -108,57 +108,26 @@ enum AndroidRSAPublicKey {
         }
         return result
     }
-}
-
-/// Just enough DER to read `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`,
-/// which is what `SecKeyCopyExternalRepresentation` returns for an RSA public key.
-enum DER {
-    static func rsaPublicKey(from data: Data) throws -> (modulus: Data, exponent: UInt32) {
-        var offset = 0
-        let sequence = try readTLV(data, &offset)
-        guard sequence.tag == 0x30 else {
-            throw ADBError.keyUnavailable("expected a DER SEQUENCE, found tag \(sequence.tag)")
+    /// `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`, which is what
+    /// `SecKeyCopyExternalRepresentation` returns for an RSA public key.
+    ///
+    /// The numbers are read through the certificate layer's DER reader rather than a second
+    /// parser: a certificate carries the same shape in its subjectPublicKeyInfo, and two readers
+    /// of one format is one reader too many. What is restored here is the width — DER writes the
+    /// modulus minimally, while adbd's fixed-width struct indexes 64 limbs of it.
+    static func publicKey(fromDER der: Data) throws -> (modulus: Data, exponent: UInt32) {
+        let numbers: RSANumbers
+        do {
+            numbers = try X509Certificate.rsaNumbers(fromPublicKeyDER: der)
+        } catch {
+            throw ADBError.keyUnavailable(
+                (error as? LocalizedError)?.errorDescription ?? "the DER public key could not be read")
         }
-        var inner = 0
-        let modulusField = try readTLV(sequence.body, &inner)
-        let exponentField = try readTLV(sequence.body, &inner)
-        guard modulusField.tag == 0x02, exponentField.tag == 0x02 else {
-            throw ADBError.keyUnavailable("expected DER INTEGERs in the RSA public key")
-        }
-        let modulus = modulusField.body.drop { $0 == 0 }
-        guard modulus.count <= AndroidRSAPublicKey.modulusByteCount else {
+        guard numbers.modulus.count <= modulusByteCount else {
             throw ADBError.keyUnavailable("RSA modulus is larger than 2048 bits")
         }
-        var padded = Data(repeating: 0, count: AndroidRSAPublicKey.modulusByteCount - modulus.count)
-        padded.append(contentsOf: modulus)
-        let exponent = exponentField.body.reduce(into: UInt32(0)) { $0 = ($0 << 8) | UInt32($1) }
-        return (padded, exponent)
-    }
-
-    private static func readTLV(_ data: Data, _ offset: inout Int) throws -> (tag: UInt8, body: Data) {
-        let bytes = [UInt8](data)
-        guard offset + 2 <= bytes.count else {
-            throw ADBError.keyUnavailable("truncated DER value")
-        }
-        let tag = bytes[offset]
-        var length = Int(bytes[offset + 1])
-        offset += 2
-        if length & 0x80 != 0 {
-            let lengthBytes = length & 0x7F
-            guard lengthBytes > 0, offset + lengthBytes <= bytes.count else {
-                throw ADBError.keyUnavailable("unsupported DER length encoding")
-            }
-            length = 0
-            for _ in 0 ..< lengthBytes {
-                length = length << 8 | Int(bytes[offset])
-                offset += 1
-            }
-        }
-        guard offset + length <= bytes.count else {
-            throw ADBError.keyUnavailable("DER value overruns the buffer")
-        }
-        let body = Data(bytes[offset ..< offset + length])
-        offset += length
-        return (tag, body)
+        var padded = Data(repeating: 0, count: modulusByteCount - numbers.modulus.count)
+        padded.append(numbers.modulus)
+        return (padded, numbers.exponent)
     }
 }

@@ -185,7 +185,7 @@ struct ADBKey {
         guard let der = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
             throw ADBError.keyUnavailable(describeSecurityError(error))
         }
-        let parts = try DER.rsaPublicKey(from: der)
+        let parts = try AndroidRSAPublicKey.publicKey(fromDER: der)
         let blob = try AndroidRSAPublicKey.encode(modulus: parts.modulus, exponent: parts.exponent)
         return "\(blob) \(Self.userInfo)"
     }

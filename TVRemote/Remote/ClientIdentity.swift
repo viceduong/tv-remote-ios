@@ -17,9 +17,11 @@
 //  no explanation, so the pair is only accepted once the key has signed a probe that verifies
 //  against the certificate's own public key.
 //
-//  The identity itself comes from `SecIdentityCreate` — public API since iOS 11.2, and the
-//  only route on iOS, since `SecIdentityCreateWithCertificate` is macOS-only and
-//  `SecPKCS12Import` needs a PKCS#12 that only an existing identity could produce.
+//  The identity is the keychain's job, not ours: iOS has no `SecIdentityCreate`
+//  (`SecIdentityCreateWithCertificate` is macOS-only, and `SecPKCS12Import` wants a PKCS#12
+//  that only an identity could produce), but a certificate whose public key matches a stored
+//  private key *is* an identity, and `kSecClassIdentity` asks for that pairing. Both halves are
+//  already stored, so the identity is found where the keychain made it.
 //
 
 import Foundation
@@ -99,7 +101,6 @@ struct ClientIdentity {
     private static func create() throws -> ClientIdentity {
         let key = try createKey()
         let publicKeyDER = try exportPublicKey(key)
-        let numbers = try X509Certificate.rsaNumbers(fromPublicKeyDER: publicKeyDER)
 
         let der = try X509Certificate.makeSelfSigned(commonName: commonName,
                                                     publicKeyDER: publicKeyDER) { tbs in
@@ -110,14 +111,27 @@ struct ClientIdentity {
         }
         store(certificate)
 
-        guard let identity = makeIdentity(certificate: certificate, key: key) else {
+        // Read the identity back instead of assuming the store took. An identity that cannot be
+        // found is one the TLS handshake cannot present, so the failure belongs here, where it
+        // can be explained, rather than at connect time as a handshake the TV silently drops.
+        guard let identity = storedIdentity(),
+              let paired = copyCertificate(of: identity),
+              let privateKey = copyPrivateKey(of: identity)
+        else {
             throw IdentityError.identityUnavailable(
-                "SecIdentityCreate rejected the key and certificate pair")
+                "the keychain did not pair the new certificate with its private key")
+        }
+        // A paired identity carrying someone else's certificate would make the TV trust a key
+        // this app cannot prove it holds, so the bytes have to be ours before they are used.
+        let pairedDER = SecCertificateCopyData(paired) as Data
+        guard pairedDER == der else {
+            throw IdentityError.identityUnavailable(
+                "the identity the keychain returned carries a different certificate")
         }
         return ClientIdentity(identity: identity,
-                              certificate: certificate,
-                              privateKey: key,
-                              numbers: numbers)
+                              certificate: paired,
+                              privateKey: privateKey,
+                              numbers: try X509Certificate.rsaNumbers(fromCertificateDER: pairedDER))
     }
 
     /// The private half, stored so the TV keeps recognising it across launches.
@@ -161,13 +175,32 @@ struct ClientIdentity {
 
     // MARK: - Storage
 
-    /// `SecIdentityCreate` is public API from iOS 11.2 but ships in Security's
-    /// backwards-compatibility section unless `ADOPT_NEW_SecIdentityCreate` is defined, so its
-    /// result is typed `SecIdentity?` here rather than unwrapped — that assignment compiles
-    /// against either declaration.
-    private static func makeIdentity(certificate: SecCertificate, key: SecKey) -> SecIdentity? {
-        let created: SecIdentity? = SecIdentityCreate(kCFAllocatorDefault, certificate, key)
-        return created
+    /// The identity the keychain formed from the stored certificate and its private key.
+    ///
+    /// The label narrows the query to our own certificate rather than any identity on the
+    /// device; what comes back is still only trusted after `isUsable` proves the halves match.
+    private static func storedIdentity() -> SecIdentity? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassIdentity,
+            kSecAttrLabel as String: commonName,
+            kSecReturnRef as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
+        return (item as! SecIdentity)
+    }
+
+    private static func copyCertificate(of identity: SecIdentity) -> SecCertificate? {
+        var certificate: SecCertificate?
+        guard SecIdentityCopyCertificate(identity, &certificate) == errSecSuccess else { return nil }
+        return certificate
+    }
+
+    private static func copyPrivateKey(of identity: SecIdentity) -> SecKey? {
+        var key: SecKey?
+        guard SecIdentityCopyPrivateKey(identity, &key) == errSecSuccess else { return nil }
+        return key
     }
 
     private static func store(_ certificate: SecCertificate) {
@@ -181,13 +214,15 @@ struct ClientIdentity {
         SecItemAdd(query as CFDictionary, nil)
     }
 
+    /// The stored identity, with everything taken from it rather than looked up separately: the
+    /// certificate it carries is the one the TV will see, and the key it carries is the one that
+    /// has to match it.
     private static func load() -> ClientIdentity? {
-        guard let key = storedKey(),
-              let certificate = storedCertificate(),
-              let identity = makeIdentity(certificate: certificate, key: key),
-              let publicKey = SecKeyCopyPublicKey(key),
-              let der = SecKeyCopyExternalRepresentation(publicKey, nil),
-              let numbers = try? X509Certificate.rsaNumbers(fromPublicKeyDER: der as Data)
+        guard let identity = storedIdentity(),
+              let certificate = copyCertificate(of: identity),
+              let key = copyPrivateKey(of: identity),
+              let numbers = try? X509Certificate.rsaNumbers(
+                  fromCertificateDER: SecCertificateCopyData(certificate) as Data)
         else { return nil }
         return ClientIdentity(identity: identity,
                               certificate: certificate,
