@@ -6,11 +6,15 @@
 //
 //  Pairing is not a login: the TV stores this certificate and later challenges us to prove we
 //  hold its key. So the identity has to survive relaunches, which rules out the in-memory key
-//  that is enough for the adb path — both halves go to the keychain, under their own tags:
+//  that is enough for the adb path — both halves go to the keychain:
 //
 //    * the RSA private key, permanent, so the TV recognises it on every launch;
 //    * the self-signed certificate, so the key can be presented as a `SecIdentity` without
 //      regenerating (and thus changing) it.
+//
+//  The two halves are not stored alike. A key is ours to name, so it carries an application tag;
+//  a certificate has no such attribute (see `KeychainCertificate`) and is held by its label alone,
+//  which is also what an identity query is answered by.
 //
 //  Like ADBKey, nothing is trusted by inspection. A stored key and a stored certificate can
 //  both look right and belong to different keys, and the TV would reject every connection with
@@ -70,7 +74,6 @@ struct ClientIdentity {
     static let commonName = "tvremote-ios"
 
     private static let keyTag = Data("dev.pi.tvremote.gtv.key".utf8)
-    private static let certificateTag = Data("dev.pi.tvremote.gtv.cert".utf8)
     private static let keySizeBits = 2048
     /// A throwaway message, used to prove the stored key and certificate belong together.
     private static let probe = Data("tvremote-gtv-identity-probe".utf8)
@@ -242,21 +245,10 @@ struct ClientIdentity {
 
     /// Stores the certificate under the label `storedIdentity()` looks up.
     ///
-    /// The label is cleared first, not only our own tag: an identity query is answered by label,
-    /// so a certificate left behind by an earlier build would be the one the keychain pairs with
-    /// the new key — and the TV would then be shown a certificate whose key this app cannot use.
     /// A store that fails is worth saying out loud, because the failure it causes later ("no
     /// identity") points nowhere near the real cause.
     private static func store(_ certificate: SecCertificate) throws {
-        deleteCertificate()
-        deleteCertificates(matching: [kSecAttrLabel as String: commonName])
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certificateTag,
-            kSecAttrLabel as String: commonName,
-            kSecValueRef as String: certificate,
-        ]
-        let status = SecItemAdd(query as CFDictionary, nil)
+        let status = KeychainCertificate.store(certificate, label: commonName)
         guard status == errSecSuccess else {
             throw IdentityError.keychain("the certificate could not be stored: \(describe(status))")
         }
@@ -293,15 +285,7 @@ struct ClientIdentity {
     }
 
     private static func storedCertificate() -> SecCertificate? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecAttrApplicationTag as String: certificateTag,
-            kSecReturnRef as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-        return (item as! SecCertificate)
+        KeychainCertificate.certificate(label: commonName)
     }
 
     private static func hasStoredItems() -> Bool {
@@ -309,13 +293,7 @@ struct ClientIdentity {
     }
 
     private static func deleteCertificate() {
-        deleteCertificates(matching: [kSecAttrApplicationTag as String: certificateTag])
-    }
-
-    private static func deleteCertificates(matching match: [String: Any]) {
-        var query: [String: Any] = [kSecClass as String: kSecClassCertificate]
-        query.merge(match) { _, new in new }
-        SecItemDelete(query as CFDictionary)
+        KeychainCertificate.delete(label: commonName)
     }
 
     /// The keychain's own words for a status, so a failure names something that can be looked up.
