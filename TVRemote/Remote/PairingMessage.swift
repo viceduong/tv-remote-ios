@@ -7,8 +7,8 @@
 //  Pairing happens on port 6467 and is a strict call-and-response: the TV waits for each of
 //  our messages and gives up after ten seconds, so the order below is not a suggestion. The
 //  code the TV shows is six hex characters; the client proves it by hashing its own RSA
-//  numbers, the TV's RSA numbers and the last four characters of the code, then checking that
-//  the digest's first byte equals the code's first two characters. Getting that check right
+//  numbers, the TV's RSA numbers and the two bytes the last four characters name, then checking
+//  that the digest's first byte equals the code's first two characters. Getting that check right
 //  matters: a wrong code is refused by the TV and counts as a failed attempt, and the TV
 //  starts delaying pairing connections after the fifth.
 //
@@ -37,8 +37,22 @@ struct PairingCode: Equatable {
     /// The two characters the digest's first byte has to equal.
     var checkByte: UInt8? { UInt8(text.prefix(2), radix: 16) }
 
-    /// The four characters that are hashed.
-    var tail: Data { Data(text.dropFirst(2).utf8) }
+    /// The two bytes the last four characters name — the code's value, not the characters that
+    /// spell it. The reference client hashes `bytes.fromhex(code[2:])`, so `34AB` contributes
+    /// `0x34 0xAB`; hashing the four ASCII characters instead yields a digest the TV refuses,
+    /// and the local check rejects the code before it is ever sent.
+    var tail: Data {
+        let scalars = Array(text.unicodeScalars.dropFirst(2))
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(scalars.count / 2)
+        var index = 0
+        while index + 1 < scalars.count {
+            let pair = String(scalars[index]) + String(scalars[index + 1])
+            bytes.append(UInt8(pair, radix: 16) ?? 0)
+            index += 2
+        }
+        return Data(bytes)
+    }
 }
 
 /// The numbers an RSA public key is: a big-endian modulus and an exponent.
