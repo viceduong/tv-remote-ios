@@ -90,6 +90,19 @@ final class ProtocolTests: XCTestCase {
                        Data("host::\0".utf8))
     }
 
+    /// protocol.txt: the two ids in a stream message "are always relative to the *sender* of
+    /// the message, so for a receiver, the meanings are effectively reversed." The TV's own
+    /// numbering is in arg0 and ours in arg1; reading them the other way round does not throw,
+    /// it just marks the wrong stream ready and answers with ids the TV does not recognise —
+    /// which is how a live session goes silent right after the first command.
+    func testADeviceFrameNamesTheTVsStreamInArg0AndOursInArg1() {
+        let ready = ADBMessage(command: .okay, arg0: 42, arg1: 7)
+        let ids = StreamIDs(fromDevice: ready)
+
+        XCTAssertEqual(ids.local, 7, "arg1 is the stream id we chose")
+        XCTAssertEqual(ids.remote, 42, "arg0 is the stream id the TV chose")
+    }
+
     /// adbd drops a public key whose last byte is not `'\0'` — silently, with no dialog and no
     /// reply — so the terminator is the difference between "approve on the TV" and a client
     /// that waits 90 s for a dialog the TV was never asked to show.

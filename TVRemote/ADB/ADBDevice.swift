@@ -329,24 +329,29 @@ actor ADBDevice {
     private func route(_ message: ADBMessage) async throws {
         switch message.command {
         case .okay:
-            requests[message.arg0]?.markReady(remoteID: message.arg1)
+            // A READY from the TV is where its id for the stream arrives, so this is the one
+            // place that learns it.
+            let ids = StreamIDs(fromDevice: message)
+            requests[ids.local]?.markReady(remoteID: ids.remote)
 
         case .write:
-            guard let request = requests[message.arg0] else {
-                await sendClose(local: message.arg0, remote: message.arg1)
+            let ids = StreamIDs(fromDevice: message)
+            guard let request = requests[ids.local] else {
+                await sendClose(local: ids.local, remote: ids.remote)
                 return
             }
             request.append(message.payload)
             // Acknowledge every WRTE or the device stops after its first window.
             try await send(ADBMessage(command: .okay,
-                                      arg0: message.arg0,
-                                      arg1: message.arg1))
+                                      arg0: ids.local,
+                                      arg1: ids.remote))
             if let isComplete = request.isComplete, isComplete(request.buffer) {
                 await finish(request.localID, with: .success(request.buffer))
             }
 
         case .close:
-            if let request = requests[message.arg0] {
+            let ids = StreamIDs(fromDevice: message)
+            if let request = requests[ids.local] {
                 await finish(request.localID, with: .success(request.buffer))
             }
 

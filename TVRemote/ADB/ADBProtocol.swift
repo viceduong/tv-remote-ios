@@ -86,6 +86,35 @@ struct ADBMessage: Sendable {
     }
 }
 
+/// The two stream ids a message carries, read from *this* side of the wire.
+///
+/// protocol.txt is explicit about direction: "The identifiers 'local-id' and 'remote-id' are
+/// always relative to the *sender* of the message, so for a receiver, the meanings are
+/// effectively reversed." So a frame the TV sends — READY, WRITE, CLOSE — names the TV's own
+/// stream in `arg0` and ours in `arg1`, while the frame we answer with names ours in `arg0`
+/// and the TV's in `arg1`.
+///
+/// Getting this backwards does not fail loudly. Both sides number their streams from 1 in
+/// separate counters, so a swapped id still looks plausible — it just addresses whatever
+/// stream happens to hold that number, or nothing at all, and the TV goes quiet.
+struct StreamIDs: Equatable, Sendable {
+    /// Our id for the stream: the key `requests` is filed under.
+    let local: UInt32
+    /// The TV's id for the same stream: what our messages must name.
+    let remote: UInt32
+
+    /// Reads the ids out of a message the TV sent, whose own numbering comes first.
+    init(fromDevice message: ADBMessage) {
+        local = message.arg1
+        remote = message.arg0
+    }
+
+    init(local: UInt32, remote: UInt32) {
+        self.local = local
+        self.remote = remote
+    }
+}
+
 extension Data {
     mutating func appendLittleEndian(_ value: UInt32) {
         Swift.withUnsafeBytes(of: value.littleEndian) { append(contentsOf: $0) }

@@ -899,6 +899,32 @@ final class TVRemoteController: ObservableObject {
 
     // MARK: - Helpers
 
+    /// What the failure card's Copy button puts on the pasteboard.
+    ///
+    /// The sentence alone says what broke but not what the session was doing when it did, and
+    /// "keeps losing connection" has already cost several round trips. The recent activity travels
+    /// with it, oldest first, so the paste carries the answer to whatever the sentence asks.
+    var failureReport: String {
+        let failure = connectFailure ?? status.headline
+        let trail = activity.prefix(Self.reportTrail).reversed().map { entry in
+            Self.reportClock.string(from: entry.time) + "  " + entry.text
+        }
+        var parts = [failure]
+        if !trail.isEmpty { parts.append(trail.joined(separator: "\n")) }
+        parts.append(AppBuild.report)
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// How many activity lines ride along with a copied failure: enough to show the handshake and
+    /// the command that followed it, short enough to paste.
+    private static let reportTrail = 12
+
+    private static let reportClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
     private func fail(_ error: Error) {
         record(message(for: error), kind: .error)
     }
@@ -926,5 +952,20 @@ extension TVRemoteController.Status {
     var wantsPairing: Bool {
         if case .needsPairing = self { return true }
         return false
+    }
+
+    /// The sentence the status pill is showing, so a copied report starts with something readable
+    /// even when the failure card is empty (a dropped session records its reason, not a failure).
+    var headline: String {
+        switch self {
+        case .disconnected:
+            return "Not connected"
+        case .connecting:
+            return "Connecting"
+        case .needsPairing(let text), .failed(let text):
+            return text
+        case .connected:
+            return "Connected"
+        }
     }
 }
