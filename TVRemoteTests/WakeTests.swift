@@ -71,4 +71,38 @@ final class WakeTests: XCTestCase {
         XCTAssertTrue(WakeOnLan.magicPacket(for: [0x18, 0x4f]).isEmpty)
         XCTAssertTrue(WakeOnLan.magicPacket(for: []).isEmpty)
     }
+
+    // MARK: - Asking the TV
+
+    // Asking the TV for its MAC opens an adb session, and an adb session on a TV that has not
+    // remembered this iPhone's key raises "Allow USB debugging?". The rules that decide when
+    // the question is asked at all are therefore worth pinning exactly.
+
+    func testAUsableAddressOnFileIsNeverAskedForAgain() {
+        // The address already wakes the TV, so there is nothing to learn — even on a fresh
+        // address the app has never asked.
+        XCTAssertFalse(TVRemoteController.needsMACLearning(macOnFile: "18:4f:32:9b:5b:df",
+                                                           address: "192.168.1.32",
+                                                           attemptedFor: ""))
+    }
+
+    func testAnEmptyFieldIsAskedForOncePerAddress() {
+        XCTAssertTrue(TVRemoteController.needsMACLearning(macOnFile: "",
+                                                          address: "192.168.1.32",
+                                                          attemptedFor: ""))
+        // Already asked this address: an unanswered dialog must not repeat on every reconnect.
+        XCTAssertFalse(TVRemoteController.needsMACLearning(macOnFile: "",
+                                                           address: "192.168.1.32",
+                                                           attemptedFor: "192.168.1.32"))
+        // A different TV is a different question.
+        XCTAssertTrue(TVRemoteController.needsMACLearning(macOnFile: "",
+                                                          address: "192.168.1.40",
+                                                          attemptedFor: "192.168.1.32"))
+    }
+
+    func testAnUnreadableFieldCountsAsEmpty() {
+        XCTAssertTrue(TVRemoteController.needsMACLearning(macOnFile: "not a mac",
+                                                          address: "192.168.1.32",
+                                                          attemptedFor: ""))
+    }
 }

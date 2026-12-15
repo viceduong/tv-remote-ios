@@ -92,18 +92,22 @@ not the bundle id, is what identifies this remote to the TV.
    times*, then *Developer options ▸ Network debugging ▸ On*. Note the address under
    *Settings ▸ Device ▸ Network*. For waking it over the network, also turn on *Settings ▸
    Network ▸ Remote start ▸ On*, and check the MAC address the app shows under **Wake the
-   TV** — it is learned automatically once you connect.
+   TV** — an empty field is filled in from the TV on the first connect, and **Ask the TV for its
+   MAC** asks again on purpose (that opens an adb shell session, so the TV may show its *Allow
+   USB debugging?* dialog).
 2. **In the app:** open the status pill. If the TV is off, press **Wake it now** first, then
    **Search for the TV**; or type the address straight in once you know it. iOS will ask for
    **Local Network** access the first time — allow it. Denying it does not fail loudly: every
    connection simply never connects, so the scan reports an empty network forever.
-3. **On the TV:** an *Allow USB debugging?* dialog appears showing **tvremote@ios**. Accept it
-   with the Sony remote and tick *Always allow*. It arrives about a second after the pill says
-   *Approve on the TV*; no dialog within 20 s means the key never reached the TV, and the card
-   says which setting to toggle.
+3. **On the TV:** an *Allow USB debugging?* dialog appears showing **tvremote@ios** only when
+   the app needs a shell session — launching apps, screenshots, the console, or learning the MAC
+   for an empty wake field. The remote session itself needs no adb, so a plain connect raises no
+   dialog and neither does switching away from the app and back. Accept it with the Sony remote
+   and tick *Always allow*; no dialog within 20 s means the key never reached the TV, and the
+   card says which setting to toggle.
 
-Step 3 happens once. The phone keeps an RSA-2048 key in the iOS keychain and the TV keeps the
-matching entry in `/data/misc/adb/adb_keys`.
+Step 3 happens once per TV. The phone keeps an RSA-2048 key in the iOS keychain and the TV keeps
+the matching entry in `/data/misc/adb/adb_keys`.
 
 The keychain can hold a *public* half under the same tag as the private key — a key that
 exists, decodes, and cannot sign — so nothing trusts a stored key by inspection: the app reads

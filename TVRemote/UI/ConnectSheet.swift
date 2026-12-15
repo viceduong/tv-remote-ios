@@ -215,6 +215,14 @@ struct ConnectSheet: View {
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color.black.opacity(0.30)))
 
+                ActionButton(title: "Ask the TV for its MAC",
+                             symbol: "arrow.down.doc",
+                             tint: Theme.surface,
+                             isEnabled: controller.isConnected) {
+                    isEditing = false
+                    Task { await controller.askTVForMAC() }
+                }
+
                 ActionButton(title: controller.isWaking ? "Waking the TV…" : "Wake it now",
                              symbol: "sun.max",
                              tint: Theme.surface,
@@ -231,8 +239,9 @@ struct ConnectSheet: View {
                 }
 
                 Text("A TV in standby answers nothing until it wakes, so wake it first, then scan. "
-                     + "The address is learned automatically after connecting; Remote start must "
-                     + "be on at the TV for this to reach it.")
+                     + "An empty address is learned from the TV on connect; asking for it yourself "
+                     + "opens a shell session, which the TV may want you to approve. Remote start "
+                     + "must be on at the TV for this to reach it.")
                     .font(.caption2)
                     .foregroundStyle(Theme.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)

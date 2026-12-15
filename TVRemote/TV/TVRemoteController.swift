@@ -122,19 +122,23 @@ final class TVRemoteController: ObservableObject {
     }
 
     /// The TV's MAC address, for waking it over the network before a scan. Persisted,
-    /// learned from the TV once per address, and editable in case the wrong one is on file.
+    /// learned from the TV when the field is empty, and editable in case the wrong one is on file.
     @Published var macAddress: String {
         didSet {
             UserDefaults.standard.set(macAddress, forKey: Self.macKey)
             // The last wake report described a different address, so it no longer applies.
             wakeReport = nil
+            // A cleared or unreadable field means "ask the TV again", so the attempt that failed
+            // to fill it must not stand in the way of the next connect.
+            if WakeOnLan.parse(macAddress) == nil { forgetMACAttempt() }
         }
     }
 
-    /// The address whose MAC has already been learned from the TV. Reading it over adb costs a
-    /// shell session, and on a TV that has not remembered this iPhone's key that session raises
-    /// "Allow USB debugging?" — so it is asked once, not on every connect.
-    private var macLearnedFor: String
+    /// The address whose MAC this app has already gone to the TV for. Reading the MAC means
+    /// opening a shell session, and a TV that has not remembered this iPhone's key answers a
+    /// shell session with its "Allow USB debugging?" dialog — so the question is asked once per
+    /// address, never on every connect, and only when the address on file is unusable.
+    private var macLearnAttemptedFor: String
 
     private static let hostKey = "dev.pi.tvremote.host"
     private static let macKey = "dev.pi.tvremote.mac"
@@ -154,7 +158,7 @@ final class TVRemoteController: ObservableObject {
     init() {
         host = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
         macAddress = UserDefaults.standard.string(forKey: Self.macKey) ?? WakeOnLan.firstRunDefault
-        macLearnedFor = UserDefaults.standard.string(forKey: Self.macHostKey) ?? ""
+        macLearnAttemptedFor = UserDefaults.standard.string(forKey: Self.macHostKey) ?? ""
     }
 
     var isConnected: Bool { status == .connected }
@@ -263,7 +267,10 @@ final class TVRemoteController: ObservableObject {
             // and the state readout can wait until something actually needs a shell — and a
             // shell is a second, separate authentication with the TV, which asks for approval
             // every time it does not recognise the key. So it is asked once per address.
-            if macLearnedFor != address { Task { await self.learnMAC() } }
+            if Self.needsMACLearning(macOnFile: macAddress, address: address,
+                                     attemptedFor: macLearnAttemptedFor) {
+                Task { await self.learnMAC() }
+            }
         } catch {
             self.remote?.onUpdate = nil
             self.remote = nil
@@ -643,11 +650,32 @@ final class TVRemoteController: ObservableObject {
         }
     }
 
+    /// Whether a connect should go and ask the TV for its MAC.
+    ///
+    /// Only a field that cannot wake anything needs the answer: a TV with a usable address on
+    /// file has nothing to teach, and asking anyway means an adb session, which means the TV's
+    /// "Allow USB debugging?" dialog. The attempt is remembered per address, so an unanswered
+    /// dialog costs one prompt rather than one per reconnect — switching away from the app and
+    /// back must not raise it again.
+    nonisolated static func needsMACLearning(macOnFile: String, address: String,
+                                             attemptedFor: String) -> Bool {
+        guard WakeOnLan.parse(macOnFile) == nil else { return false }
+        return attemptedFor != address
+    }
+
+    /// Asks the TV for its MAC address on purpose — the explicit path behind the sheet's
+    /// button, the one way to open a shell session when a usable address is already on file.
+    func askTVForMAC() async {
+        await learnMAC()
+    }
+
     /// Remember how to wake this TV. Reads the MAC of the wired (then wireless)
     /// interface from the TV itself once connected, so the field only needs typing when
-    /// the TV was never connected to. Best-effort: a failure leaves the stored address be
-    /// and leaves the address marked unlearned, so the next connect tries again.
+    /// the TV was never connected to. Best-effort: a failure leaves the stored address be,
+    /// and the attempt is recorded either way so the TV is not asked again on every connect.
     private func learnMAC() async {
+        let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        defer { rememberMACAttempt(address) }
         guard let device = await ensureADB() else { return }
         for interface in ["eth0", "wlan0"] {
             guard let output = try? await device.shell("cat /sys/class/net/\(interface)/address") else { continue }
@@ -659,13 +687,25 @@ final class TVRemoteController: ObservableObject {
                     macAddress = formatted
                     record("Wake-up address \(formatted) learned from the TV", kind: .info)
                 }
-                // Only a successful read counts: an adb session the TV did not approve must not
-                // be remembered as done, or the MAC would never be learned at all.
-                macLearnedFor = host.trimmingCharacters(in: .whitespacesAndNewlines)
-                UserDefaults.standard.set(macLearnedFor, forKey: Self.macHostKey)
+                rememberMACAttempt(address)
                 return
             }
         }
+    }
+
+    /// Records that this address has been asked. Persisted so a relaunch — which is what
+    /// switching apps turns into on this phone — does not re-open the question.
+    private func rememberMACAttempt(_ address: String) {
+        guard !address.isEmpty, macLearnAttemptedFor != address else { return }
+        macLearnAttemptedFor = address
+        UserDefaults.standard.set(address, forKey: Self.macHostKey)
+    }
+
+    /// Forgets the attempt, so a cleared MAC field is asked for again on the next connect.
+    private func forgetMACAttempt() {
+        guard !macLearnAttemptedFor.isEmpty else { return }
+        macLearnAttemptedFor = ""
+        UserDefaults.standard.removeObject(forKey: Self.macHostKey)
     }
 
     func refreshScreenshot() async {
