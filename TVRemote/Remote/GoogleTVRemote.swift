@@ -35,6 +35,9 @@ enum GoogleTVError: LocalizedError, Equatable {
     case closed(String)
     case refused(String)
     case unmappedKey(String)
+    /// This iPhone is what stopped the connection — iOS's Local Network permission, or no Wi-Fi
+    /// at all. Nothing was asked of the TV, so the sentence must not blame it for silence.
+    case blocked(String)
 
     var errorDescription: String? {
         switch self {
@@ -52,6 +55,8 @@ enum GoogleTVError: LocalizedError, Equatable {
             return "The TV refused the connection: \(detail)"
         case .unmappedKey(let title):
             return "The TV remote protocol has no code for \(title)"
+        case .blocked(let detail):
+            return detail
         }
     }
 
@@ -205,9 +210,11 @@ final class GoogleTVRemote: @unchecked Sendable {
         do {
             try await link.open(timeout: timeout)
         } catch {
+            // Read before `close()`, which is what forgets the link.
+            let withheld = link.permissionRefused
             link.close()
             forget(link)
-            throw await classify(error)
+            throw await classify(error, localNetworkWithheld: withheld)
         }
 
         onStage?(.waitingForTV)
@@ -224,7 +231,10 @@ final class GoogleTVRemote: @unchecked Sendable {
     /// was quiet — a second handshake on the pair port, which the TV has to allow an unpaired
     /// client or nobody could ever pair. The alert is asked first, because it costs nothing and
     /// the TV said it itself.
-    private func classify(_ error: Error) async -> GoogleTVError {
+    private func classify(_ error: Error, localNetworkWithheld: Bool = false) async -> GoogleTVError {
+        // iOS parked the socket for a permission answer, so nothing was ever sent and the pair
+        // port probe would park in exactly the same way. Say what the switch is instead.
+        if localNetworkWithheld { return Self.localNetworkBlocked }
         guard !Self.isTLSRefusal(error), let tls = identity.tlsIdentity else {
             return Self.verdict(after: error, pairPortAnswers: false)
         }
@@ -239,6 +249,12 @@ final class GoogleTVRemote: @unchecked Sendable {
         probe.close()
         return Self.verdict(after: error, pairPortAnswers: answers)
     }
+
+    /// The verdict when iOS is the one holding the connection: the switch in Settings, not the TV.
+    static let localNetworkBlocked = GoogleTVError.blocked(
+        "iOS has not let TV Remote onto the local network, so the connection never left this "
+            + "iPhone. Turn TV Remote on in Settings \u{25B8} Privacy & Security \u{25B8} Local "
+            + "Network, then connect again.")
 
     /// Whether the failure was the TV refusing the handshake rather than nothing answering.
     static func isTLSRefusal(_ error: Error) -> Bool {

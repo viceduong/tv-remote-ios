@@ -155,6 +155,9 @@ enum ConnectDiagnosis {
     /// Whether a failed connect is worth a follow-up probe. Nothing the probe can see would
     /// improve these: the socket was never the problem.
     static func wantsProbe(for error: Error) -> Bool {
+        // iOS withheld the network, so anything the probe dialled would be withheld too: the
+        // verdict is already known and a second measurement would only add noise.
+        if let remote = error as? GoogleTVError, case .blocked = remote { return false }
         guard let error = error as? ADBError else { return true }
         switch error {
         case .authenticationRejected, .keyUnavailable, .notConnected:

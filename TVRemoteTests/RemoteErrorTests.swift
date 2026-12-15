@@ -12,6 +12,7 @@
 //  the pairing.
 //
 
+import Network
 import XCTest
 @testable import TVRemote
 
@@ -68,5 +69,36 @@ final class RemoteErrorTests: XCTestCase {
         let quiet = LinkError.timeout("the handshake with the TV did not finish")
         let text = GoogleTVRemote.verdict(after: quiet, pairPortAnswers: false).localizedDescription
         XCTAssertEqual(text, "No answer from the TV: the handshake with the TV did not finish")
+    }
+
+    // MARK: - What iOS said while it withheld the socket
+
+    func testAParkedSocketNamesTheCodeIOSGaveIt() {
+        let described = GoogleTVLink.describe(.posix(.EACCES))
+        XCTAssertTrue(described.contains("POSIX 13"), described)
+        XCTAssertTrue(described.contains("Permission denied"), described)
+        XCTAssertTrue(GoogleTVLink.isPermissionRefusal(.posix(.EACCES)))
+        XCTAssertTrue(GoogleTVLink.isPermissionRefusal(.posix(.EPERM)))
+        // A route that has not come up yet parks the same way and must not be read as a refusal:
+        // it clears by itself as soon as the phone is back on the network.
+        XCTAssertFalse(GoogleTVLink.isPermissionRefusal(.posix(.EHOSTUNREACH)))
+        XCTAssertFalse(GoogleTVLink.isPermissionRefusal(.dns(-65554)))
+    }
+
+    func testAPermissionWaitIsNotReportedAsTheTVBeingQuiet() {
+        // What the link says when the deadline passes on a socket iOS parked for its permission
+        // alert: the sentence still carries the clause, and the reason after it.
+        let detail = "the handshake with the TV did not finish (iOS kept the connection parked: "
+            + GoogleTVLink.describe(.posix(.EACCES)) + ")"
+        let text = GoogleTVRemote.failure(for: LinkError.timeout(detail)).localizedDescription
+        XCTAssertTrue(text.hasPrefix("No answer from the TV: the handshake with the TV did not finish"), text)
+        XCTAssertTrue(text.contains("POSIX 13"), text)
+
+        // And what the app says instead when the wait was the permission itself: no probe, no
+        // prefix, and the switch named.
+        let verdict = GoogleTVRemote.localNetworkBlocked.localizedDescription
+        XCTAssertFalse(verdict.hasPrefix("No answer from the TV"), verdict)
+        XCTAssertTrue(verdict.contains("Local Network"), verdict)
+        XCTAssertTrue(verdict.contains("Settings"), verdict)
     }
 }

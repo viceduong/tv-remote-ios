@@ -20,6 +20,7 @@
 //      reads split wherever TCP likes, so the buffer has to hold partial messages.
 //
 
+import Darwin
 import Foundation
 import Network
 import Security
@@ -165,6 +166,13 @@ final class GoogleTVLink: @unchecked Sendable {
     private var closed = false
     private var handshakeDone = false
     private var readyContinuation: CheckedContinuation<Void, Error>?
+    /// The task that will fail the handshake if it runs past the deadline. Held so a handshake
+    /// that finishes first can cancel it.
+    private var handshakeDeadline: Task<Void, Never>?
+    /// What iOS said while it held the socket in `.waiting` instead of connecting or refusing.
+    private var parked: String?
+    /// Whether that wait was iOS withholding the local network rather than an unfinished route.
+    private var parkedForPermission = false
 
     /// Called once when the link stops, so the owner can surface it without polling.
     var onClose: (@Sendable (Error?) -> Void)?
@@ -178,6 +186,14 @@ final class GoogleTVLink: @unchecked Sendable {
     /// What the handshake offered, so a miss can name what was seen instead of guessing.
     var peerCertificateAccount: String {
         peerBox.reading.account
+    }
+
+    /// Whether the wait was iOS withholding local-network access — a switch in Settings, not the
+    /// TV's silence, and the one cause that must not be reported as "no answer from the TV".
+    var permissionRefused: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return parkedForPermission
     }
 
     init(host: String, port: UInt16, identity: sec_identity_t) {
@@ -242,7 +258,10 @@ final class GoogleTVLink: @unchecked Sendable {
                     // and a TLS alert arrives as one of those. It is not recoverable: the TV has
                     // already said no, so it is reported now rather than waited out until the
                     // deadline, which used to spend ten seconds to learn nothing.
-                    guard let refusal = Self.refusal(of: error) else { return }
+                    guard let refusal = Self.refusal(of: error) else {
+                        self.noteParked(error)
+                        return
+                    }
                     self.fail(refusal)
                 case .cancelled:
                     self.fail(LinkError.closed("the TV closed the connection"))
@@ -250,10 +269,17 @@ final class GoogleTVLink: @unchecked Sendable {
                     break
                 }
             }
-            connection.start(queue: queue)
-            _ = after(timeout) { [weak self] in
-                self?.fail(LinkError.timeout("the handshake with the TV did not finish"))
+            // Armed before the socket starts so a handshake that wins the race can always cancel
+            // it. It used to be fire-and-forget: ten seconds after `open()` — including ten
+            // seconds after a *successful* handshake — the deadline ran and failed the live
+            // session with "the handshake with the TV did not finish".
+            let deadline = after(timeout) { [weak self] in
+                self?.expireHandshake()
             }
+            lock.lock()
+            handshakeDeadline = deadline
+            lock.unlock()
+            connection.start(queue: queue)
         }
     }
 
@@ -265,6 +291,64 @@ final class GoogleTVLink: @unchecked Sendable {
     private static func refusal(of error: NWError) -> LinkError? {
         guard case .tls(let status) = error else { return nil }
         return .tls(status)
+    }
+
+    /// Whether a deadline that fires now still has a handshake left to fail.
+    ///
+    /// The deadline is armed when `open()` starts and a successful handshake cannot be allowed
+    /// to run into it: failing a live session with "the handshake did not finish" ten seconds
+    /// after it completed is what "keeps losing connection" was.
+    static func deadlineStillBites(handshakeDone: Bool, closed: Bool) -> Bool {
+        !handshakeDone && !closed
+    }
+
+    /// The deadline passed without a handshake. Whatever iOS said about the socket goes into the
+    /// sentence: a socket it is holding for a permission answer and a TV that never replied
+    /// arrive here identically otherwise, and they want opposite things done about them.
+    private func expireHandshake() {
+        lock.lock()
+        let mootsDeadline = !Self.deadlineStillBites(handshakeDone: handshakeDone, closed: closed)
+        let reason = parked
+        lock.unlock()
+        guard !mootsDeadline else { return }
+
+        var detail = "the handshake with the TV did not finish"
+        if let reason { detail += " (iOS kept the connection parked: \(reason))" }
+        fail(LinkError.timeout(detail))
+    }
+
+    /// Records what iOS said while holding the socket in `.waiting`.
+    private func noteParked(_ error: NWError) {
+        let reason = Self.describe(error)
+        let permission = Self.isPermissionRefusal(error)
+        lock.lock()
+        parked = reason
+        parkedForPermission = parkedForPermission || permission
+        lock.unlock()
+    }
+
+    /// `NWError` as a line a reader can act on: the POSIX code with its text, since
+    /// "POSIX 13 (Permission denied)" names the switch while "the operation could not be
+    /// completed" names nothing.
+    static func describe(_ error: NWError) -> String {
+        switch error {
+        case .posix(let code):
+            let text = String(cString: strerror(code.rawValue))
+            return "POSIX \(code.rawValue) (\(text))"
+        case .dns(let code):
+            return "DNS \(code)"
+        case .tls(let status):
+            return "TLS \(status)"
+        default:
+            return error.localizedDescription
+        }
+    }
+
+    /// Whether this is iOS refusing the local network (EACCES/EPERM) rather than a route that has
+    /// not come up yet. Both arrive as `.waiting`; only the first will never clear by itself.
+    static func isPermissionRefusal(_ error: NWError) -> Bool {
+        guard case .posix(let code) = error else { return false }
+        return code == .EACCES || code == .EPERM
     }
 
     func send(_ body: Data) async throws {
@@ -303,7 +387,10 @@ final class GoogleTVLink: @unchecked Sendable {
         isUp = false
         let continuation = readyContinuation
         readyContinuation = nil
+        let deadline = handshakeDeadline
+        handshakeDeadline = nil
         lock.unlock()
+        deadline?.cancel()
 
         let reason = LinkError.closed("closed by the app")
         continuation?.resume(throwing: reason)
@@ -354,7 +441,10 @@ final class GoogleTVLink: @unchecked Sendable {
         isUp = true
         let continuation = readyContinuation
         readyContinuation = nil
+        let deadline = handshakeDeadline
+        handshakeDeadline = nil
         lock.unlock()
+        deadline?.cancel()
         continuation?.resume()
     }
 
@@ -368,7 +458,10 @@ final class GoogleTVLink: @unchecked Sendable {
         handshakeDone = true
         let continuation = readyContinuation
         readyContinuation = nil
+        let deadline = handshakeDeadline
+        handshakeDeadline = nil
         lock.unlock()
+        deadline?.cancel()
 
         continuation?.resume(throwing: error)
         inbox.fail(error)

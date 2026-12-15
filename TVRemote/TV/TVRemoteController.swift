@@ -109,9 +109,10 @@ final class TVRemoteController: ObservableObject {
     @Published private(set) var isWaking = false
     /// What the last manual wake achieved, worded as advice.
     @Published private(set) var wakeReport: String?
-    /// The full text of the last failed connection: the error, the socket's own notes, and what
-    /// a follow-up probe could still see of the TV. The status pill truncates to one line, so
-    /// without this a failure cannot be read at all.
+    /// The full text of the last failure — a connect that never opened, a session that died, a
+    /// pairing that could not start: the error, the socket's own notes, and what a follow-up
+    /// probe could still see of the TV. The status pill is one short line on purpose, so this is
+    /// where a failure is actually read, and every path that sets `.failed` fills it.
     @Published private(set) var connectFailure: String?
     @Published private(set) var activity: [LogEntry] = []
 
@@ -121,8 +122,7 @@ final class TVRemoteController: ObservableObject {
     }
 
     /// The TV's MAC address, for waking it over the network before a scan. Persisted,
-    /// relearned from the TV on every successful connection, and editable in case the
-    /// wrong one is on file.
+    /// learned from the TV once per address, and editable in case the wrong one is on file.
     @Published var macAddress: String {
         didSet {
             UserDefaults.standard.set(macAddress, forKey: Self.macKey)
@@ -131,8 +131,14 @@ final class TVRemoteController: ObservableObject {
         }
     }
 
+    /// The address whose MAC has already been learned from the TV. Reading it over adb costs a
+    /// shell session, and on a TV that has not remembered this iPhone's key that session raises
+    /// "Allow USB debugging?" — so it is asked once, not on every connect.
+    private var macLearnedFor: String
+
     private static let hostKey = "dev.pi.tvremote.host"
     private static let macKey = "dev.pi.tvremote.mac"
+    private static let macHostKey = "dev.pi.tvremote.macHost"
 
     private var remote: GoogleTVRemote?
     private var clientIdentity: ClientIdentity?
@@ -148,6 +154,7 @@ final class TVRemoteController: ObservableObject {
     init() {
         host = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
         macAddress = UserDefaults.standard.string(forKey: Self.macKey) ?? WakeOnLan.firstRunDefault
+        macLearnedFor = UserDefaults.standard.string(forKey: Self.macHostKey) ?? ""
     }
 
     var isConnected: Bool { status == .connected }
@@ -164,7 +171,10 @@ final class TVRemoteController: ObservableObject {
         case .connecting(.waitingForTV): return "Waiting for the TV…"
         case .needsPairing: return "Needs pairing"
         case .connected: return model ?? "Connected"
-        case .failed(let reason): return reason
+        // The pill is one line with `.truncationMode(.middle)`, so the reason turned into
+        // "No answer from…TV did not finish" — a sentence nobody can act on. The pill says that
+        // it failed and opens the sheet, whose “Why it failed” card holds the whole text.
+        case .failed: return "Connection failed"
         }
     }
 
@@ -190,7 +200,7 @@ final class TVRemoteController: ObservableObject {
     func connect(to target: String) {
         let address = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !address.isEmpty else {
-            status = .failed("Enter the TV's address, or scan for it")
+            failFor("Enter the TV's address, or scan for it")
             return
         }
         host = address
@@ -250,8 +260,10 @@ final class TVRemoteController: ObservableObject {
             currentApp = remote.currentApp
             record(model.map { "Connected to \($0)" } ?? "Connected", kind: .info)
             // Only the remote session is required. The TV already told us what it is; the MAC
-            // and the state readout can wait until something actually needs a shell.
-            if !macAddress.isEmpty { Task { await self.learnMAC() } }
+            // and the state readout can wait until something actually needs a shell — and a
+            // shell is a second, separate authentication with the TV, which asks for approval
+            // every time it does not recognise the key. So it is asked once per address.
+            if macLearnedFor != address { Task { await self.learnMAC() } }
         } catch {
             self.remote?.onUpdate = nil
             self.remote = nil
@@ -262,10 +274,12 @@ final class TVRemoteController: ObservableObject {
                 return
             }
             let failure = message(for: error)
-            status = .failed(failure)
+            // Composed before the pill is told, so the card that explains the failure and the
+            // pill that announces it can never disagree about whether there is an explanation.
             let text = await describeConnectFailure(error, host: address, notes: notes,
                                                     transport: .remote)
             connectFailure = text
+            status = .failed(failure)
             record(text, kind: .error)
         }
     }
@@ -293,6 +307,9 @@ final class TVRemoteController: ObservableObject {
         case .closed(let reason):
             guard isConnected else { return }
             queuedKeys.removeAll()
+            // A session that dies while in use gets the same treatment as a connect that never
+            // opened: the pill says it failed and the card carries the reason in full.
+            connectFailure = "Session lost: \(reason)"
             status = .failed(reason)
             record("Session lost: \(reason)", kind: .error)
         }
@@ -628,7 +645,8 @@ final class TVRemoteController: ObservableObject {
 
     /// Remember how to wake this TV. Reads the MAC of the wired (then wireless)
     /// interface from the TV itself once connected, so the field only needs typing when
-    /// the TV was never connected to. Best-effort: a failure leaves the stored address be.
+    /// the TV was never connected to. Best-effort: a failure leaves the stored address be
+    /// and leaves the address marked unlearned, so the next connect tries again.
     private func learnMAC() async {
         guard let device = await ensureADB() else { return }
         for interface in ["eth0", "wlan0"] {
@@ -641,6 +659,10 @@ final class TVRemoteController: ObservableObject {
                     macAddress = formatted
                     record("Wake-up address \(formatted) learned from the TV", kind: .info)
                 }
+                // Only a successful read counts: an adb session the TV did not approve must not
+                // be remembered as done, or the MAC would never be learned at all.
+                macLearnedFor = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                UserDefaults.standard.set(macLearnedFor, forKey: Self.macHostKey)
                 return
             }
         }
@@ -825,7 +847,7 @@ final class TVRemoteController: ObservableObject {
         guard !isPairing else { return }
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !address.isEmpty else {
-            status = .failed("Enter the TV's address, or scan for it")
+            failFor("Enter the TV's address, or scan for it")
             return
         }
 
@@ -856,7 +878,11 @@ final class TVRemoteController: ObservableObject {
             status = .needsPairing("Enter the code the TV is showing.")
             record("The TV is showing a pairing code — type it in", kind: .info)
         } catch {
-            record("Pairing could not start: \(message(for: error))", kind: .error)
+            // Recorded *and* shown: a pairing attempt that never reached the TV is the same
+            // failure as a connect that never did, and the sheet has one place to say so.
+            let text = message(for: error)
+            record("Pairing could not start: \(text)", kind: .error)
+            connectFailure = ConnectDiagnosis.compose(error: text, notes: [], verdict: nil)
         }
     }
 
@@ -892,8 +918,8 @@ final class TVRemoteController: ObservableObject {
         isPairing = false
         pairingStarted = false
         if case .needsPairing = status {
-            status = .failed("Pairing was cancelled — the TV will not accept keys from this iPhone "
-                             + "until it is paired.")
+            failFor("Pairing was cancelled — the TV will not accept keys from this iPhone "
+                    + "until it is paired.")
         }
     }
 
@@ -927,6 +953,13 @@ final class TVRemoteController: ObservableObject {
 
     private func fail(_ error: Error) {
         record(message(for: error), kind: .error)
+    }
+
+    /// Fails with nothing to probe and nothing to tear down: the sentence goes into the card and
+    /// the pill shows only its short label.
+    private func failFor(_ text: String) {
+        connectFailure = text
+        status = .failed(text)
     }
 
     private func message(for error: Error) -> String {

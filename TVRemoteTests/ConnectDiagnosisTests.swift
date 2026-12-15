@@ -145,6 +145,12 @@ final class ConnectDiagnosisTests: XCTestCase {
         XCTAssertFalse(ConnectDiagnosis.wantsProbe(for: ADBError.notConnected))
     }
 
+    /// iOS withholding the local network is already the verdict: a probe would park in exactly
+    /// the same way, and waiting for it would only delay the sentence that names the switch.
+    func testProbeIsSkippedWhenIOSWithheldTheNetwork() {
+        XCTAssertFalse(ConnectDiagnosis.wantsProbe(for: GoogleTVRemote.localNetworkBlocked))
+    }
+
     func testProbeRunsForEveryTransportFailure() {
         XCTAssertTrue(ConnectDiagnosis.wantsProbe(for: ADBError.timeout("no answer")))
         XCTAssertTrue(ConnectDiagnosis.wantsProbe(for: ADBError.io("cancelled")))
