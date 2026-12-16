@@ -89,19 +89,25 @@ struct PressableStyle: ButtonStyle {
 /// at all — an empty circle, indistinguishable from a dead key. `KeyGlyph` keeps every key
 /// inside symbols that shipped no later than iOS 14, comfortably under the 15.0 deployment
 /// target, and puts the direction on the badge instead.
+///
+/// The badge sits *beside* the glyph rather than on it: a plus nudged over the speaker's cone
+/// reads as a smudge on the cone, and an offset tuned by eye only holds for one font size. A row
+/// makes the gap real spacing, so the two marks stay apart at any `size`.
 struct KeyGlyph: View {
     let key: TVKey
     var size: CGFloat
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Image(systemName: key.systemImage)
-                .font(.system(size: size, weight: .semibold))
-            if let badge = key.systemImageBadge {
+        if let badge = key.systemImageBadge {
+            HStack(spacing: size * 0.14) {
+                Image(systemName: key.systemImage)
+                    .font(.system(size: size, weight: .semibold))
                 Image(systemName: badge)
                     .font(.system(size: size * 0.46, weight: .heavy))
-                    .offset(x: size * 0.22, y: -size * 0.12)
             }
+        } else {
+            Image(systemName: key.systemImage)
+                .font(.system(size: size, weight: .semibold))
         }
     }
 }
