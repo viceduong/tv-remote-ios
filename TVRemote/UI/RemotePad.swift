@@ -203,8 +203,7 @@ private struct HoldKey: View {
     }
 
     var body: some View {
-        Image(systemName: key.systemImage)
-            .font(.system(size: diameter * 0.36, weight: .semibold))
+        KeyGlyph(key: key, size: diameter * 0.36)
             .foregroundStyle(.white.opacity(controller.isConnected ? 1 : 0.3))
             .frame(width: diameter, height: diameter)
             .background(Circle().fill(isHeld ? Theme.keyBright : Theme.key))

@@ -83,6 +83,29 @@ struct PressableStyle: ButtonStyle {
     }
 }
 
+/// The drawn mark for a key: its symbol, plus the small badge the symbol cannot carry.
+///
+/// SF Symbols are versioned with iOS and a name the running system does not have draws nothing
+/// at all — an empty circle, indistinguishable from a dead key. `KeyGlyph` keeps every key
+/// inside symbols that shipped no later than iOS 14, comfortably under the 15.0 deployment
+/// target, and puts the direction on the badge instead.
+struct KeyGlyph: View {
+    let key: TVKey
+    var size: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Image(systemName: key.systemImage)
+                .font(.system(size: size, weight: .semibold))
+            if let badge = key.systemImageBadge {
+                Image(systemName: badge)
+                    .font(.system(size: size * 0.46, weight: .heavy))
+                    .offset(x: size * 0.22, y: -size * 0.12)
+            }
+        }
+    }
+}
+
 struct KeyButton: View {
     let symbol: String
     var title: String?

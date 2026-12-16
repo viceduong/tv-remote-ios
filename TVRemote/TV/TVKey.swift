@@ -101,12 +101,26 @@ enum TVKey: String, CaseIterable, Identifiable, Sendable {
         case .previous: return "backward.end.fill"
         case .rewind: return "gobackward.10"
         case .fastForward: return "goforward.10"
-        case .volumeUp: return "speaker.plus.fill"
-        case .volumeDown: return "speaker.minus.fill"
+        case .volumeUp: return "speaker.fill"
+        case .volumeDown: return "speaker.fill"
         case .volumeMute: return "speaker.slash.fill"
         case .power: return "power"
         case .wake: return "sun.max"
         case .sleep: return "moon.zzz"
+        }
+    }
+
+    /// A mark drawn beside the glyph where the base symbol cannot say which way the key goes.
+    ///
+    /// `speaker.plus.fill` and `speaker.minus.fill` arrived with iOS 16, and the phone this app
+    /// runs on is on 15.6.1 — a symbol that iOS does not have draws nothing at all, so the two
+    /// volume keys rendered as empty circles. The base `speaker.fill` exists since iOS 13, and
+    /// `plus` / `minus` are as old, so the direction is carried by a badge instead.
+    var systemImageBadge: String? {
+        switch self {
+        case .volumeUp: return "plus"
+        case .volumeDown: return "minus"
+        default: return nil
         }
     }
 }
