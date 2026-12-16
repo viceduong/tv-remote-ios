@@ -39,6 +39,7 @@ enum RemotePanel: String, CaseIterable, Identifiable {
 
 struct RootView: View {
     @StateObject private var controller = TVRemoteController()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var panel: RemotePanel = .remote
     @State private var showsConnect = false
     @State private var showsKeyboard = false
@@ -69,6 +70,15 @@ struct RootView: View {
         // onAppear rather than .task: .task takes a @Sendable closure, which cannot call the
         // main-actor controller synchronously, and there is no async work to await.
         .onAppear { controller.autoConnect() }
+        // A socket does not survive suspension: returning to the app reopens the session instead
+        // of leaving a dead one on screen as "Connection failed" until the user taps Connect.
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .background: controller.wentToBackground()
+            case .active: controller.foregrounded()
+            default: break
+            }
+        }
     }
 
     private var header: some View {

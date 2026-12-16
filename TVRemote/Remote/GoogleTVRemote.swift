@@ -212,8 +212,13 @@ final class GoogleTVRemote: @unchecked Sendable {
         } catch {
             // Read before `close()`, which is what forgets the link.
             let withheld = link.permissionRefused
+            let cancelled = link.closedByApp
             link.close()
             forget(link)
+            // The app itself ended this attempt (a newer connect replaced it). Nothing was asked
+            // of the TV, so there is no verdict to reach and no pair-port probe worth spending
+            // four seconds on — the caller only needs to know the attempt is over.
+            if cancelled { throw GoogleTVError.closed("the app closed the attempt") }
             throw await classify(error, localNetworkWithheld: withheld)
         }
 

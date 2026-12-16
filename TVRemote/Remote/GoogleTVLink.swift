@@ -164,6 +164,10 @@ final class GoogleTVLink: @unchecked Sendable {
     private var framer = ProtoFramer()
     private var isUp = false
     private var closed = false
+    /// Closed deliberately from this side, not by the TV or by a failure. Whoever is waiting on
+    /// `open()` uses it to tell "the app cancelled this attempt" apart from "the TV refused it":
+    /// the first needs no verdict and no pair-port probe.
+    private var closedByUs = false
     private var handshakeDone = false
     private var readyContinuation: CheckedContinuation<Void, Error>?
     /// The task that will fail the handshake if it runs past the deadline. Held so a handshake
@@ -194,6 +198,15 @@ final class GoogleTVLink: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return parkedForPermission
+    }
+
+    /// Whether this link was ended by `close()` rather than by the TV. A new connect attempt
+    /// closes the previous link, so its waiter wakes up with a `closed` error that is not a
+    /// failure of the TV at all.
+    var closedByApp: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closedByUs
     }
 
     init(host: String, port: UInt16, identity: sec_identity_t) {
@@ -384,6 +397,7 @@ final class GoogleTVLink: @unchecked Sendable {
         lock.lock()
         let wasClosed = closed
         closed = true
+        closedByUs = true
         isUp = false
         let continuation = readyContinuation
         readyContinuation = nil

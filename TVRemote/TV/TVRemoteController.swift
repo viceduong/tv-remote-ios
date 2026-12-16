@@ -154,6 +154,22 @@ final class TVRemoteController: ObservableObject {
     private var connectTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var didAutoConnect = false
+    /// Which connect attempt owns the published state. Cancelling the previous task is not
+    /// enough: a task suspended in a socket wait does not notice cancellation, so it can wake up
+    /// after a newer attempt has already connected and publish its own obsolete failure over the
+    /// live session. Every attempt carries the generation it was started with and drops its
+    /// result if a newer one has begun.
+    private var connectGeneration: UInt64 = 0
+    /// Whether the user wants a connection at all. Distinct from `status`: a session that dies
+    /// in the background leaves the status failed, but the user's intent is still "connected",
+    /// so returning to the app reopens it. An explicit disconnect clears it, and then returning
+    /// to the app must not dial the TV again.
+    private var wantsConnection = false
+    /// Set when the app enters the background and cleared when it returns. iOS does not keep a
+    /// socket alive across suspension, so a session that still reads `.connected` on return is a
+    /// claim about the past: it is reopened rather than trusted. Control Centre and notification
+    /// shades only go `.inactive`, never `.background`, so they do not disturb a good session.
+    private var wasBackgrounded = false
 
     init() {
         host = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
@@ -209,11 +225,59 @@ final class TVRemoteController: ObservableObject {
         }
         host = address
         connectTask?.cancel()
-        connectTask = Task { await self.open(address) }
+        connectGeneration &+= 1
+        let generation = connectGeneration
+        wantsConnection = true
+        connectTask = Task { await self.open(address, generation: generation) }
     }
 
-    private func open(_ address: String) async {
+    /// Called when the app goes to the background, so the return can tell a real resume from a
+    /// Control Centre visit.
+    func wentToBackground() {
+        wasBackgrounded = true
+    }
+
+    /// Called when the app comes back to the foreground. iOS drops a socket while the app is
+    /// suspended, so a session that was healthy when the user switched away is usually dead on
+    /// return — and the honest status then reads "Connection failed" until something dials
+    /// again. Nothing else does: `autoConnect` runs once per launch. Reopen instead, unless the
+    /// user deliberately disconnected or the TV has to be paired first (a reconnect cannot pair).
+    func foregrounded() {
+        let returning = wasBackgrounded
+        wasBackgrounded = false
+        guard wantsConnection else { return }
+        guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        // A session that was connected when the app left is a stale socket now: the OS closed it
+        // during suspension and the read loop may not have noticed yet. Reopen rather than
+        // present a connected remote that cannot send a key.
+        if returning, status == .connected {
+            record("Reopening the session after returning to the app", kind: .info)
+            connect()
+            return
+        }
+        guard Self.shouldReconnectOnForeground(wantsConnection: wantsConnection,
+                                                status: status) else { return }
+        record("Reopening the session after returning to the app", kind: .info)
+        connect()
+    }
+
+    /// Whether returning to the foreground should dial the TV again. Pure, so it can be pinned
+    /// without a controller and a network.
+    nonisolated static func shouldReconnectOnForeground(wantsConnection: Bool,
+                                                         status: Status) -> Bool {
+        guard wantsConnection else { return false }
+        switch status {
+        case .disconnected, .failed: return true
+        // A live or in-flight attempt needs nothing; pairing needs the user, not another dial.
+        case .connected, .connecting, .needsPairing: return false
+        }
+    }
+
+    private func open(_ address: String, generation: UInt64) async {
         await teardown()
+        // A newer attempt started while the previous teardown was finishing; it owns the state.
+        guard generation == connectGeneration else { return }
         state = .empty
         model = nil
         volume = nil
@@ -249,14 +313,25 @@ final class TVRemoteController: ObservableObject {
 
             let remote = GoogleTVRemote(host: address, identity: identity, clientName: "TV Remote")
             remote.onUpdate = { [weak self] update in
-                Task { @MainActor in self?.apply(update) }
+                Task { @MainActor in
+                    guard let self, self.owns(generation) else { return }
+                    self.apply(update)
+                }
             }
             self.remote = remote
             status = .connecting(.handshaking)
 
             let info = try await remote.connect(onStage: { [weak self] stage in
-                Task { @MainActor in self?.stageChanged(stage) }
+                Task { @MainActor in self?.stageChanged(stage, generation: generation) }
             })
+
+            // A newer attempt replaced this one while the handshake was in flight. Its session is
+            // the one the UI must describe, so close this one quietly and say nothing.
+            guard generation == connectGeneration else {
+                remote.onUpdate = nil
+                remote.close()
+                return
+            }
 
             status = .connected
             model = info.summary.isEmpty ? nil : info.summary
@@ -272,6 +347,10 @@ final class TVRemoteController: ObservableObject {
                 Task { await self.learnMAC() }
             }
         } catch {
+            // An attempt that has been superseded by a newer one has no verdict to publish:
+            // its failure is an artefact of being cancelled, and publishing it would overwrite
+            // the state of the attempt the user actually asked for.
+            guard generation == connectGeneration else { return }
             self.remote?.onUpdate = nil
             self.remote = nil
             if case GoogleTVError.needsPairing(let detail) = error {
@@ -285,13 +364,21 @@ final class TVRemoteController: ObservableObject {
             // pill that announces it can never disagree about whether there is an explanation.
             let text = await describeConnectFailure(error, host: address, notes: notes,
                                                     transport: .remote)
+            // The probe above is an await, so a newer attempt may have started meanwhile.
+            guard generation == connectGeneration else { return }
             connectFailure = text
             status = .failed(failure)
             record(text, kind: .error)
         }
     }
 
-    private func stageChanged(_ stage: ConnectStage) {
+    /// Whether a connect attempt still owns the published state.
+    private func owns(_ generation: UInt64) -> Bool {
+        generation == connectGeneration
+    }
+
+    private func stageChanged(_ stage: ConnectStage, generation: UInt64) {
+        guard generation == connectGeneration else { return }
         guard case .connecting = status else { return }
         switch stage {
         case .handshaking: status = .connecting(.handshaking)
@@ -350,8 +437,11 @@ final class TVRemoteController: ObservableObject {
     }
 
     func disconnect() async {
+        wantsConnection = false
         connectTask?.cancel()
         connectTask = nil
+        // Anything still in flight is from before the disconnect and must not report back.
+        connectGeneration &+= 1
         await teardown()
         status = .disconnected
         state = .empty
