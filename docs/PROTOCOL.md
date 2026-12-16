@@ -160,3 +160,21 @@ put dialogs on the screen.
   explicit step the user takes, because `TV-DRIVING.md` records that this model's NIC often
   ignores it from deep standby — so the app reports what it did instead of pretending the TV
   is awake.
+
+## 7. Panel power: the protocol's own keys are inert here
+
+Measured on the KD-49X8000C over the paired 6466 session (2026-12-17), from the dev box with
+`androidtvremote2`:
+
+* `KEYCODE_WAKEUP` (224) sent while the TV reports `is_on == false` (the half-awake network
+  standby that Wake-on-LAN leaves it in) changes nothing — `is_on` is still `false` four seconds
+  later, and thirty seconds later.
+* `KEYCODE_SLEEP` (223) sent while `is_on == true` likewise changes nothing: `is_on` stayed
+  `true` for 28 s of polling.
+* `KEYCODE_POWER` (26) does move the panel both ways, about three seconds after the frame:
+  `is_on` flips and the foreground app is back at the launcher on wake.
+
+So `PanelPower` in the app never sends 223 or 224. It sends 26 — the toggling key — and only
+when the TV's own `remote_power` report says the toggle moves the panel towards the requested
+state; when the request is already satisfied, or the TV has not reported yet, it presses nothing
+and says so in the console.

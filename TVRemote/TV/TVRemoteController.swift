@@ -622,7 +622,7 @@ final class TVRemoteController: ObservableObject {
     // MARK: - Power
 
     func wake() async {
-        await sendKey(.wake, label: "Wake")
+        await sendPanelPower(.wake, label: "Wake")
     }
 
     /// Wake a sleeping TV over the network, as its own step. Unlike `wake()` this needs
@@ -680,14 +680,19 @@ final class TVRemoteController: ObservableObject {
     }
 
     func sleep() async {
-        await sendKey(.sleep, label: "Sleep")
+        await sendPanelPower(.sleep, label: "Sleep")
     }
 
-    /// Wakes the TV by key code over the open session. The protocol has no "on" field — the power
-    /// key toggles — so a dedicated WAKE key code (224) is used instead, which does not toggle a
-    /// TV that is already on.
-    private func sendKey(_ key: TVKey, label: String) async {
+    /// Turns the panel off or on over the open session, following `PanelPower`: this BRAVIA
+    /// ignores the protocol's dedicated WAKEUP and SLEEP key codes, so the toggling POWER key is
+    /// what moves it — and the TV's own power report decides whether pressing it does what the
+    /// button promises. When it would not, the reason goes to the console instead of the TV.
+    private func sendPanelPower(_ move: PanelPower.Move, label: String) async {
         guard let remote, isConnected else { return }
+        guard let key = PanelPower.key(for: move, wakefulness: state.wakefulness) else {
+            record(PanelPower.nothingToDo(for: move, wakefulness: state.wakefulness), kind: .info)
+            return
+        }
         do {
             try await remote.press(key)
             record(label, kind: .command)
