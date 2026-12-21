@@ -97,6 +97,45 @@ final class ConnectDiagnosisTests: XCTestCase {
         XCTAssertTrue(shell.contains("Network debugging"), shell)
     }
 
+    // MARK: - The internet
+
+    /// Over the internet "join the TV's Wi-Fi" is advice that cannot work: the public name is
+    /// not on any Wi-Fi this phone can join, and the thing to check is the phone's connection
+    /// or the forward that carries the name to the TV.
+    func testAnInternetFailureDoesNotTellTheUserToJoinTheTVsWiFi() {
+        let unroutable = ConnectDiagnosis.verdict(host: "tv.2031.lol",
+                                                 outcome: .failed(.unroutable),
+                                                 isLocal: false)
+        XCTAssertFalse(unroutable.contains("Wi-Fi"), unroutable)
+        XCTAssertTrue(unroutable.contains("tv.2031.lol"), unroutable)
+        XCTAssertNotEqual(unroutable,
+                          ConnectDiagnosis.verdict(host: "tv.2031.lol", outcome: .failed(.unroutable)))
+
+        let timedOut = ConnectDiagnosis.verdict(host: "tv.2031.lol",
+                                               outcome: .failed(.timedOut),
+                                               transport: .remote,
+                                               isLocal: false)
+        XCTAssertFalse(timedOut.contains("asleep — its Wi-Fi sleeps with it"), timedOut)
+        XCTAssertTrue(timedOut.contains("forward"), timedOut)
+    }
+
+    /// The sentences name the ports that were actually dialled, not the protocol's defaults.
+    func testTheVerdictNamesThePortsThatWereUsed() {
+        let refused = ConnectDiagnosis.verdict(host: "tv.2031.lol",
+                                              outcome: .failed(.refused),
+                                              transport: .shell,
+                                              adbPort: 25555)
+        XCTAssertTrue(refused.contains("25555"), refused)
+        XCTAssertFalse(refused.contains("on 5555"), refused)
+
+        let remoteRefused = ConnectDiagnosis.verdict(host: "tv.2031.lol",
+                                                    outcome: .failed(.refused),
+                                                    transport: .remote,
+                                                    adbPort: 25555,
+                                                    remotePort: 16466)
+        XCTAssertTrue(remoteRefused.contains("25555"), remoteRefused)
+    }
+
     // MARK: - Composition
 
     func testComposeKeepsTheOrderErrorThenNotesThenVerdict() {

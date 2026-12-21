@@ -113,15 +113,16 @@ enum ConnectStage: Sendable, Equatable {
 }
 
 final class GoogleTVRemote: @unchecked Sendable {
-    /// The remote-session port. Keys, volume, power and app links all live here.
-    static let apiPort: UInt16 = 6466
-    /// The pairing port, and the port that proves the TV is up when the api port refuses.
-    static let pairPort: UInt16 = 6467
-
-    let host: String
+    /// Where the TV is and which doors lead to it. A bare address carries the protocol's own
+    /// ports (6466 remote, 6467 pairing); a host reached through a tunnel or port forward can
+    /// name different ones, and every socket this class opens reads them from here rather than
+    /// from a constant, so the same session works on the home network and over the internet.
+    let endpoint: TVEndpoint
     let identity: ClientIdentity
     /// The name the TV shows in its pairing dialog.
     let clientName: String
+
+    var host: String { endpoint.host }
 
     private let lock = NSLock()
     private var link: GoogleTVLink?
@@ -134,8 +135,8 @@ final class GoogleTVRemote: @unchecked Sendable {
     private var app: String?
     private var powered: Bool?
 
-    init(host: String, identity: ClientIdentity, clientName: String = "TV Remote") {
-        self.host = host
+    init(endpoint: TVEndpoint, identity: ClientIdentity, clientName: String = "TV Remote") {
+        self.endpoint = endpoint
         self.identity = identity
         self.clientName = clientName
     }
@@ -193,7 +194,7 @@ final class GoogleTVRemote: @unchecked Sendable {
         }
 
         let ready = Promise<TVRemoteDevice>()
-        let link = GoogleTVLink(host: host, port: Self.apiPort, identity: tls)
+        let link = GoogleTVLink(host: endpoint.host, port: endpoint.remotePort, identity: tls)
         link.onClose = { [weak self, weak link] error in
             guard let self, let link else { return }
             let outcome = error.map { Self.failure(for: $0) }
@@ -241,7 +242,7 @@ final class GoogleTVRemote: @unchecked Sendable {
         guard !Self.isTLSRefusal(error), let tls = identity.tlsIdentity else {
             return Self.verdict(after: error, pairPortAnswers: false)
         }
-        let probe = GoogleTVLink(host: host, port: Self.pairPort, identity: tls)
+        let probe = GoogleTVLink(host: endpoint.host, port: endpoint.pairPort, identity: tls)
         let answers: Bool
         do {
             try await probe.open(timeout: 4)
@@ -456,7 +457,7 @@ final class GoogleTVRemote: @unchecked Sendable {
             throw GoogleTVError.unusableIdentity("the stored key and certificate could not be presented together")
         }
 
-        let link = GoogleTVLink(host: host, port: Self.pairPort, identity: tls)
+        let link = GoogleTVLink(host: endpoint.host, port: endpoint.pairPort, identity: tls)
         lock.lock()
         pairingLink = link
         lock.unlock()

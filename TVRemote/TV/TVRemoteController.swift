@@ -116,10 +116,36 @@ final class TVRemoteController: ObservableObject {
     @Published private(set) var connectFailure: String?
     @Published private(set) var activity: [LogEntry] = []
 
-    /// The address last used; persisted so the app reconnects on launch.
+    /// The address last used; persisted so the app reconnects on launch. May carry a remote
+    /// port (`tv.2031.lol:16466`), because one text field is all an address bar should be.
     @Published var host: String {
-        didSet { UserDefaults.standard.set(host, forKey: Self.hostKey) }
+        didSet {
+            UserDefaults.standard.set(host, forKey: Self.hostKey)
+            syncEndpoint()
+        }
     }
+
+    /// Optional overrides for the two doors that cannot be typed into the address field. Empty
+    /// means the protocol's own port, which is what a TV on the home network wants.
+    @Published var pairPortText: String {
+        didSet {
+            UserDefaults.standard.set(pairPortText, forKey: Self.pairPortKey)
+            syncEndpoint()
+        }
+    }
+
+    @Published var adbPortText: String {
+        didSet {
+            UserDefaults.standard.set(adbPortText, forKey: Self.adbPortKey)
+            syncEndpoint()
+        }
+    }
+
+    /// Where the TV is, resolved from the address text and the port overrides. Every socket this
+    /// controller opens — the remote session, pairing, the adb shell, probes and scans — reads
+    /// its host and port from here, so the same build reaches the TV on the home network and
+    /// through a name that only resolves on the internet.
+    @Published private(set) var endpoint: TVEndpoint
 
     /// The TV's MAC address, for waking it over the network before a scan. Persisted,
     /// learned from the TV when the field is empty, and editable in case the wrong one is on file.
@@ -141,6 +167,8 @@ final class TVRemoteController: ObservableObject {
     private var macLearnAttemptedFor: String
 
     private static let hostKey = "dev.pi.tvremote.host"
+    private static let pairPortKey = "dev.pi.tvremote.pairPort"
+    private static let adbPortKey = "dev.pi.tvremote.adbPort"
     private static let macKey = "dev.pi.tvremote.mac"
     private static let macHostKey = "dev.pi.tvremote.macHost"
 
@@ -172,9 +200,35 @@ final class TVRemoteController: ObservableObject {
     private var wasBackgrounded = false
 
     init() {
-        host = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
+        // A fresh install points at the name that works from anywhere. An address already on
+        // file is the user's own choice and is left alone — the LAN address stays usable by
+        // simply typing it.
+        let stored = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
+        host = stored.isEmpty ? TVEndpoint.defaultHost : stored
+        pairPortText = UserDefaults.standard.string(forKey: Self.pairPortKey) ?? ""
+        adbPortText = UserDefaults.standard.string(forKey: Self.adbPortKey) ?? ""
+        endpoint = TVEndpoint(host: host)
         macAddress = UserDefaults.standard.string(forKey: Self.macKey) ?? WakeOnLan.firstRunDefault
         macLearnAttemptedFor = UserDefaults.standard.string(forKey: Self.macHostKey) ?? ""
+        syncEndpoint()
+    }
+
+    /// Re-resolves the endpoint from the address text and the port overrides. Unparseable text
+    /// still yields an endpoint carrying the host as typed, so a readout or a log line never
+    /// goes blank while the user is mid-edit; connecting is what rejects it.
+    private func syncEndpoint() {
+        let overrides = TVEndpoint(host: "",
+                                   pairPort: TVEndpoint.port(from: pairPortText)
+                                       ?? TVEndpoint.defaultPairPort,
+                                   adbPort: TVEndpoint.port(from: adbPortText)
+                                       ?? TVEndpoint.defaultADBPort)
+        if let parsed = TVEndpoint.parse(host, keeping: overrides) {
+            endpoint = parsed
+        } else {
+            endpoint = TVEndpoint(host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  pairPort: overrides.pairPort,
+                                  adbPort: overrides.adbPort)
+        }
     }
 
     var isConnected: Bool { status == .connected }
@@ -223,12 +277,21 @@ final class TVRemoteController: ObservableObject {
             failFor("Enter the TV's address, or scan for it")
             return
         }
+        // A typo in the port is refused here rather than dialled: `tv.2031.lol:64x6` is not an
+        // address, and handing it to a socket would produce a failure that explains nothing.
+        guard TVEndpoint.parse(address, keeping: endpoint) != nil else {
+            failFor("That address cannot be dialled — check the host and the port.")
+            return
+        }
         host = address
+        // Read after `host` was written, so the endpoint carries the port the text names and
+        // the overrides the sheet holds.
+        let target = endpoint
         connectTask?.cancel()
         connectGeneration &+= 1
         let generation = connectGeneration
         wantsConnection = true
-        connectTask = Task { await self.open(address, generation: generation) }
+        connectTask = Task { await self.open(target, generation: generation) }
     }
 
     /// Called when the app goes to the background, so the return can tell a real resume from a
@@ -274,7 +337,7 @@ final class TVRemoteController: ObservableObject {
         }
     }
 
-    private func open(_ address: String, generation: UInt64) async {
+    private func open(_ endpoint: TVEndpoint, generation: UInt64) async {
         await teardown()
         // A newer attempt started while the previous teardown was finishing; it owns the state.
         guard generation == connectGeneration else { return }
@@ -284,7 +347,7 @@ final class TVRemoteController: ObservableObject {
         currentApp = nil
         status = .connecting(.openingSocket)
         connectFailure = nil
-        record("Connecting to \(address):\(GoogleTVRemote.apiPort)", kind: .info)
+        record("Connecting to \(endpoint.display)", kind: .info)
 
         let notes = ConnectNotes()
 
@@ -311,7 +374,7 @@ final class TVRemoteController: ObservableObject {
                 }
             }
 
-            let remote = GoogleTVRemote(host: address, identity: identity, clientName: "TV Remote")
+            let remote = GoogleTVRemote(endpoint: endpoint, identity: identity, clientName: "TV Remote")
             remote.onUpdate = { [weak self] update in
                 Task { @MainActor in
                     guard let self, self.owns(generation) else { return }
@@ -342,7 +405,7 @@ final class TVRemoteController: ObservableObject {
             // and the state readout can wait until something actually needs a shell — and a
             // shell is a second, separate authentication with the TV, which asks for approval
             // every time it does not recognise the key. So it is asked once per address.
-            if Self.needsMACLearning(macOnFile: macAddress, address: address,
+            if Self.needsMACLearning(macOnFile: macAddress, address: endpoint.host,
                                      attemptedFor: macLearnAttemptedFor) {
                 Task { await self.learnMAC() }
             }
@@ -362,7 +425,7 @@ final class TVRemoteController: ObservableObject {
             let failure = message(for: error)
             // Composed before the pill is told, so the card that explains the failure and the
             // pill that announces it can never disagree about whether there is an explanation.
-            let text = await describeConnectFailure(error, host: address, notes: notes,
+            let text = await describeConnectFailure(error, endpoint: endpoint, notes: notes,
                                                     transport: .remote)
             // The probe above is an await, so a newer attempt may have started meanwhile.
             guard generation == connectGeneration else { return }
@@ -417,13 +480,20 @@ final class TVRemoteController: ObservableObject {
     /// read exactly the same on screen and want opposite responses: one is a setting on the TV,
     /// the other is the phone's network or a VPN. One probe is cheap next to another round of
     /// guessing.
-    private func describeConnectFailure(_ error: Error, host: String,
+    private func describeConnectFailure(_ error: Error, endpoint: TVEndpoint,
                                        notes: ConnectNotes,
                                        transport: ConnectDiagnosis.Transport) async -> String {
         var verdict: String?
         if ConnectDiagnosis.wantsProbe(for: error) {
-            let outcome = await TVDiscovery.probe(host: host, timeout: 1.5)
-            verdict = ConnectDiagnosis.verdict(host: host, outcome: outcome, transport: transport)
+            // A name reached over the internet crosses more hops than the TV next door, so the
+            // same probe gets a wider deadline before it is called a timeout.
+            let outcome = await TVDiscovery.probe(host: endpoint.host, port: endpoint.adbPort,
+                                                  timeout: endpoint.isLocal ? 1.5 : 3)
+            verdict = ConnectDiagnosis.verdict(host: endpoint.host, outcome: outcome,
+                                               transport: transport,
+                                               adbPort: endpoint.adbPort,
+                                               remotePort: endpoint.remotePort,
+                                               isLocal: endpoint.isLocal)
         }
         return ConnectDiagnosis.compose(error: message(for: error),
                                         notes: notes.all,
@@ -477,7 +547,7 @@ final class TVRemoteController: ObservableObject {
             return (try? await auxTask.value)
         }
 
-        let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = endpoint.host
         guard !address.isEmpty else { return nil }
 
         // The key is loaded here, on the main actor, so the connecting task captures a value
@@ -501,6 +571,7 @@ final class TVRemoteController: ObservableObject {
         let task = Task<ADBDevice, Error> {
             try await ADBDevice.connect(
                 host: address,
+                port: endpoint.adbPort,
                 key: identity,
                 onStage: { _ in },
                 onNote: { note in notes.append(note) },
@@ -515,12 +586,12 @@ final class TVRemoteController: ObservableObject {
             device = opened
             auxStatus = .ready
             auxTask = nil
-            record("Shell session open on \(address):\(TVDiscovery.adbPort)", kind: .info)
+            record("Shell session open on \(address):\(endpoint.adbPort)", kind: .info)
             return opened
         } catch {
             auxTask = nil
             auxStatus = .failed(message(for: error))
-            let text = await describeConnectFailure(error, host: address, notes: notes,
+            let text = await describeConnectFailure(error, endpoint: endpoint, notes: notes,
                                                     transport: .shell)
             record("The shell session could not open. \(text)", kind: .error)
             return nil
@@ -644,7 +715,7 @@ final class TVRemoteController: ObservableObject {
         }
 
         let label = WakeOnLan.format(mac)
-        let knownHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let knownHost = endpoint.host
         isWaking = true
         defer { isWaking = false }
 
@@ -855,7 +926,7 @@ final class TVRemoteController: ObservableObject {
         scanTask = Task {
             await wakeBeforeScan()
             guard !Task.isCancelled else { isScanning = false; return }
-            for await event in TVDiscovery.discover() {
+            for await event in TVDiscovery.discover(port: endpoint.adbPort) {
                 switch event {
                 case .note(let text):
                     scanProgress = text
@@ -894,7 +965,7 @@ final class TVRemoteController: ObservableObject {
     /// seconds for a wake it never needed would be worse than not waking at all. One
     /// probe decides which case this is.
     private func wakeBeforeScan() async {
-        let knownHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let knownHost = endpoint.host
         if await awaitAnswer(at: knownHost, within: 0) { return }
         guard let mac = WakeOnLan.parse(macAddress) else {
             // Nothing to wake with; discovery alone has to find it.
@@ -927,9 +998,11 @@ final class TVRemoteController: ObservableObject {
     private func awaitAnswer(at knownHost: String, within seconds: Double) async -> Bool {
         guard !knownHost.isEmpty else { return false }
         let deadline = Date().addingTimeInterval(seconds)
+        let timeout: TimeInterval = endpoint.isLocal ? 0.8 : 2
         while true {
             if Task.isCancelled { return false }
-            if case .found = await TVDiscovery.probe(host: knownHost, timeout: 0.8) { return true }
+            if case .found = await TVDiscovery.probe(host: knownHost, port: endpoint.adbPort,
+                                                     timeout: timeout) { return true }
             // A cancelled scan and an expired budget both end here; the caller decides
             // whether the miss means “wake it and try again” or “give up”.
             guard Date() < deadline else { return false }
@@ -952,26 +1025,35 @@ final class TVRemoteController: ObservableObject {
             probeReport = "Enter the address the TV reports under Settings ▸ Network."
             return
         }
+        // The typed address may carry its own remote port; the port overrides on file still
+        // decide where adb is, which is the only door this probe knocks on.
+        let target = TVEndpoint.parse(value, keeping: endpoint) ?? endpoint
+        let timeout: TimeInterval = target.isLocal ? 3 : 6
         isProbing = true
-        probeReport = "Probing \(value):\(TVDiscovery.adbPort)…"
-        let outcome = await TVDiscovery.probe(host: value, timeout: 3)
+        probeReport = "Probing \(target.host):\(target.adbPort)…"
+        let outcome = await TVDiscovery.probe(host: target.host, port: target.adbPort,
+                                              timeout: timeout)
         switch outcome {
         case .found(let result):
             probeReport = result.requiresApproval
                 ? "\(result.host) is an adb device. Connecting will ask for approval on the TV."
                 : "\(result.displayName) at \(result.host) already trusts this iPhone — tap the arrow."
         case .failed(.refused):
-            probeReport = "\(value) is reachable but \(TVDiscovery.adbPort) is closed. Turn on Developer options ▸ Network debugging, or wake the TV."
+            probeReport = "\(target.host) is reachable but \(target.adbPort) is closed. Turn on Developer options ▸ Network debugging, or wake the TV."
         case .failed(.unroutable):
-            probeReport = "No route to \(value). This iPhone is on another network or subnet."
+            probeReport = target.isLocal
+                ? "No route to \(target.host). This iPhone is on another network or subnet."
+                : "No route to \(target.host). Check this iPhone's internet connection, or that the address is still right."
         case .failed(.denied):
             probeReport = TVDiscoveryBlock.localNetworkDenied.message
         case .failed(.notADB):
-            probeReport = "\(value) answered, but it does not speak adb."
+            probeReport = "\(target.host) answered, but it does not speak adb."
         case .failed(.timedOut):
-            probeReport = "\(value) did not answer in 3 s. The TV may be in standby with remote start off."
+            probeReport = target.isLocal
+                ? "\(target.host) did not answer in \(Int(timeout)) s. The TV may be in standby with remote start off."
+                : "\(target.host) did not answer in \(Int(timeout)) s. The TV may be off, or the port forward to it may be down."
         case .failed(.silent):
-            probeReport = "\(value) accepted the connection and then said nothing. adbd is listening but not serving: turn Network debugging off and on again."
+            probeReport = "\(target.host) accepted the connection and then said nothing. adbd is listening but not serving: turn Network debugging off and on again."
         }
         isProbing = false
     }
@@ -982,8 +1064,7 @@ final class TVRemoteController: ObservableObject {
     /// secret arrives, so the code has to be typed on a live connection.
     func startPairing() async {
         guard !isPairing else { return }
-        let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !address.isEmpty else {
+        guard !endpoint.host.isEmpty else {
             failFor("Enter the TV's address, or scan for it")
             return
         }
@@ -1007,9 +1088,17 @@ final class TVRemoteController: ObservableObject {
                            kind: .info)
                 }
             }
-            let remote = self.remote ?? GoogleTVRemote(host: address, identity: identity,
-                                                      clientName: "TV Remote")
-            self.remote = remote
+            // A remote built for a different address or port set would pair with the wrong
+            // doors, so it is replaced rather than reused.
+            let remote: GoogleTVRemote
+            if let existing = self.remote, existing.endpoint == endpoint {
+                remote = existing
+            } else {
+                self.remote?.endPairing()
+                remote = GoogleTVRemote(endpoint: endpoint, identity: identity,
+                                        clientName: "TV Remote")
+                self.remote = remote
+            }
             try await remote.startPairing()
             pairingStarted = true
             status = .needsPairing("Enter the code the TV is showing.")

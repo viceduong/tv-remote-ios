@@ -122,6 +122,9 @@ struct ConnectSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                presetRow
+                portsRow
+
                 if controller.isConnected {
                     ActionButton(title: "Disconnect", symbol: "wifi.slash", tint: Theme.surface) {
                         Task { @MainActor in
@@ -131,6 +134,59 @@ struct ConnectSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    /// One tap fills the address that works from anywhere. The home network's DHCP address
+    /// is still what Scan finds, and typing it is still allowed — this is only a shortcut.
+    private var presetRow: some View {
+        Button {
+            Haptics.tap()
+            isEditing = false
+            address = TVEndpoint.defaultHost
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "globe")
+                    .font(.caption.weight(.semibold))
+                Text("Internet · \(TVEndpoint.defaultHost)")
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Capsule().fill(Theme.key))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.08), lineWidth: 1))
+        }
+        .buttonStyle(PressableStyle())
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The two doors that cannot be typed into one address field. Empty means the protocol's
+    /// own port; a tunnel that forwards elsewhere can say so here.
+    private var portsRow: some View {
+        HStack(spacing: 8) {
+            portField("Pair port", placeholder: "6467", text: $controller.pairPortText)
+            portField("ADB port", placeholder: "5555", text: $controller.adbPortText)
+        }
+    }
+
+    private func portField(_ label: String, placeholder: String,
+                           text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(Theme.secondaryText)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.body.monospaced())
+                .foregroundStyle(.white)
+                .keyboardType(.numberPad)
+                .autocapitalization(.none)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.black.opacity(0.30)))
         }
     }
 
@@ -316,7 +372,10 @@ struct ConnectSheet: View {
                 } else {
                     Text("If the TV is asleep, wake it first — a scan will also try to wake it, "
                          + "then probe 254 addresses on port "
-                         + "\(String(TVDiscovery.adbPort)).")
+                         + "\(String(controller.endpoint.adbPort))."
+                         + (controller.endpoint.isLocal ? ""
+                            : " A scan only sees this phone's own network, so an internet "
+                              + "address is reached by typing it above instead."))
                         .font(.caption2)
                         .foregroundStyle(Theme.secondaryText)
                 }

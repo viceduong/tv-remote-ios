@@ -25,6 +25,8 @@ iPhone ── TCP 5555 ── BRAVIA KD-49X8000C (Android TV 7.0)
 - Tells you *why* a scan came up empty — permission withheld, port closed, no route, nothing
   there — instead of the same "nothing found" for all four
 - Raw `adb shell` console for everything without a button
+- Reaches the TV from anywhere through `tv.2031.lol` (or any host, with `host:port` and
+  separate pairing / adb port overrides for a tunnel), as well as at its LAN address
 
 Protocol details, including the adb wire format and the 524-byte Android public key blob, are
 in [docs/PROTOCOL.md](docs/PROTOCOL.md).

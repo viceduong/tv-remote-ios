@@ -216,3 +216,24 @@ so one rejected message ended a live session and the pill said "Connection faile
 the TV had not touched — the same symptom as a real drop with none of the cause. The pump now
 reports it as `GoogleTVUpdate.note`, which lands in the activity log and changes no state, and
 the socket closing is what ends the session if the TV does hang up.
+
+## 9. Reaching the TV over the internet
+
+The remote session is raw mutual TLS on 6466, pairing on 6467, adb on 5555. None of those can
+travel through an HTTP proxy or a Cloudflare orange-cloud record: the middlebox has to forward
+TCP untouched (a DNS-only record pointing at the home IP with port forwards, or a TCP proxy such
+as `nginx stream`). The home uplink is named `tv.2031.lol`, so that name is what a fresh install
+points at, while the TV's LAN address stays usable.
+
+The app therefore treats the address as a host plus three ports (`TVEndpoint`):
+
+- the address field accepts `host`, `host:port` or `[v6]:port`; a port typed there is the remote
+  session's, so a tunnel that forwards 6466 elsewhere is one line;
+- pairing and adb ports are separate fields in the connect sheet, persisted alongside the
+  address, because one text field cannot honestly carry three ports;
+- probes and waits widen their deadlines for a host that is not on the phone's own network
+  (1.5 s → 3 s for a connect follow-up probe, 0.8 s → 2 s while polling, 3 s → 6 s for the manual
+  test), and the failure wording for a public name drops the LAN advice ("join the TV's Wi-Fi",
+  "wake the TV's Wi-Fi") in favour of the phone's connection and the port forward;
+- Bonjour discovery, the /24 sweep and Wake-on-LAN are LAN-only by nature and stay best-effort:
+  a scan finds the TV on the phone's own network and never over the internet.
