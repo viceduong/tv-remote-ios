@@ -43,7 +43,7 @@ final class InboxTests: XCTestCase {
         }
     }
 
-    func testAFailedInboxRepeatsTheFailure() async {
+    func testAFailedInboxRepeatsTheFailure() async throws {
         let inbox = MessageInbox()
         let waiting = Task { try await inbox.next(timeout: 5) }
         try await Task.sleep(nanoseconds: 30_000_000)
