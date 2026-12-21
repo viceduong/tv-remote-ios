@@ -204,10 +204,11 @@ final class TVRemoteController: ObservableObject {
         // file is the user's own choice and is left alone — the LAN address stays usable by
         // simply typing it.
         let stored = UserDefaults.standard.string(forKey: Self.hostKey) ?? ""
-        host = stored.isEmpty ? TVEndpoint.defaultHost : stored
+        let address = stored.isEmpty ? TVEndpoint.defaultHost : stored
+        host = address
         pairPortText = UserDefaults.standard.string(forKey: Self.pairPortKey) ?? ""
         adbPortText = UserDefaults.standard.string(forKey: Self.adbPortKey) ?? ""
-        endpoint = TVEndpoint(host: host)
+        endpoint = TVEndpoint(host: address)
         macAddress = UserDefaults.standard.string(forKey: Self.macKey) ?? WakeOnLan.firstRunDefault
         macLearnAttemptedFor = UserDefaults.standard.string(forKey: Self.macHostKey) ?? ""
         syncEndpoint()
