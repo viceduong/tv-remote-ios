@@ -7,10 +7,8 @@
 //  so a thumb can drag from it onto any arrow and keep walking without lifting; the
 //  controller's queue then paces the presses so the TV's input pipeline keeps up.
 //
-//  The rows come first and the pad sits below them: transport and volume at the top, then the
-//  navigation keys a thumb reaches for without leaving the pad, and the pad — the control a
-//  thumb rests on for whole seconds — anchoring the bottom of the panel, with wake and sleep
-//  under it.
+//  Transport and volume sit at the top, the pad — the control a thumb rests on for whole
+//  seconds — follows, then the navigation keys, with wake and sleep at the very bottom.
 //
 
 import SwiftUI
@@ -29,8 +27,8 @@ struct RemotePad: View {
             VStack(spacing: 16) {
                 transportRow
                 volumeRow
-                systemRow
                 dPad
+                systemRow
                 powerRow
             }
             .padding(.bottom, 16)
