@@ -140,6 +140,64 @@ struct KeyButton: View {
     }
 }
 
+/// A key that fires on touch-down and keeps firing while the thumb rests on it.
+///
+/// The D-pad arrows and the volume rocker are the controls people hold down, and a single
+/// press per touch reads as a stuck button on a TV. The first repeat waits out a deliberate
+/// tap, then repeats at a steady cadence; the controller's press queue paces the sends so
+/// the TV's input pipeline is not flooded.
+struct HoldKey: View {
+    let key: TVKey
+    let controller: TVRemoteController
+    var diameter: CGFloat = 54
+    var tint: Color = Theme.key
+
+    @State private var repeatTask: Task<Void, Never>?
+    @State private var isHeld = false
+
+    var body: some View {
+        KeyGlyph(key: key, size: diameter * 0.36)
+            .foregroundStyle(.white.opacity(controller.isConnected ? 1 : 0.3))
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(isHeld ? Theme.keyBright : tint))
+            .overlay(Circle().strokeBorder(.white.opacity(0.09), lineWidth: 1))
+            .scaleEffect(isHeld ? 0.94 : 1)
+            .animation(.easeOut(duration: 0.12), value: isHeld)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in begin() }
+                    .onEnded { _ in end() }
+            )
+            .onDisappear { end() }
+            .accessibilityLabel(key.title)
+            .accessibilityAddTraits(.isButton)
+    }
+
+    @MainActor
+    private func begin() {
+        guard !isHeld else { return }
+        isHeld = true
+        Haptics.tap()
+        controller.press(key)
+        repeatTask = Task { @MainActor in
+            // A short pause keeps a deliberate tap from becoming a double step.
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            while !Task.isCancelled {
+                controller.press(key)
+                try? await Task.sleep(nanoseconds: 170_000_000)
+            }
+        }
+    }
+
+    @MainActor
+    private func end() {
+        isHeld = false
+        repeatTask?.cancel()
+        repeatTask = nil
+    }
+}
+
 /// A wide, labelled action — used where a circle would waste the row.
 struct ActionButton: View {
     let title: String

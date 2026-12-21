@@ -89,10 +89,8 @@ struct RemotePad: View {
     }
 
     private func arrowButton(_ key: TVKey) -> some View {
-        KeyButton(symbol: key.systemImage, title: key.title, diameter: arrow,
-                  tint: .white.opacity(0.07)) {
-            controller.press(key)
-        }
+        HoldKey(key: key, controller: controller, diameter: arrow,
+                tint: .white.opacity(0.07))
     }
 
     // MARK: - Rows
@@ -149,9 +147,9 @@ struct RemotePad: View {
         SectionCard("Volume") {
             VStack(spacing: 6) {
                 HStack(spacing: 12) {
-                    HoldKey(.volumeDown, controller: controller, diameter: 54)
-                    HoldKey(.volumeMute, controller: controller, diameter: 54)
-                    HoldKey(.volumeUp, controller: controller, diameter: 54)
+                    HoldKey(key: .volumeDown, controller: controller, diameter: 54)
+                    HoldKey(key: .volumeMute, controller: controller, diameter: 54)
+                    HoldKey(key: .volumeUp, controller: controller, diameter: 54)
                 }
                 // The level is the TV's own report, not a local guess: the keys carry no value, so
                 // the only trustworthy number is the one that arrives unsolicited afterwards.
@@ -183,64 +181,6 @@ struct RemotePad: View {
                 showsKeyboard = true
             }
         }
-    }
-}
-
-/// A key that keeps firing while a thumb rests on it — volume is the one control people
-/// hold down, and a single tap per press feels broken on a TV.
-private struct HoldKey: View {
-    let key: TVKey
-    let controller: TVRemoteController
-    let diameter: CGFloat
-
-    @State private var repeatTask: Task<Void, Never>?
-    @State private var isHeld = false
-
-    init(_ key: TVKey, controller: TVRemoteController, diameter: CGFloat = 54) {
-        self.key = key
-        self.controller = controller
-        self.diameter = diameter
-    }
-
-    var body: some View {
-        KeyGlyph(key: key, size: diameter * 0.36)
-            .foregroundStyle(.white.opacity(controller.isConnected ? 1 : 0.3))
-            .frame(width: diameter, height: diameter)
-            .background(Circle().fill(isHeld ? Theme.keyBright : Theme.key))
-            .overlay(Circle().strokeBorder(.white.opacity(0.09), lineWidth: 1))
-            .scaleEffect(isHeld ? 0.94 : 1)
-            .animation(.easeOut(duration: 0.12), value: isHeld)
-            .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in begin() }
-                    .onEnded { _ in end() }
-            )
-            .accessibilityLabel(key.title)
-            .accessibilityAddTraits(.isButton)
-    }
-
-    @MainActor
-    private func begin() {
-        guard !isHeld else { return }
-        isHeld = true
-        Haptics.tap()
-        controller.press(key)
-        repeatTask = Task { @MainActor in
-            // A short pause keeps a deliberate tap from becoming a double step.
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            while !Task.isCancelled {
-                controller.press(key)
-                try? await Task.sleep(nanoseconds: 170_000_000)
-            }
-        }
-    }
-
-    @MainActor
-    private func end() {
-        isHeld = false
-        repeatTask?.cancel()
-        repeatTask = nil
     }
 }
 

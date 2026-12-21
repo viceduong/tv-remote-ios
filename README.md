@@ -10,7 +10,7 @@ iPhone ── TCP 5555 ── BRAVIA KD-49X8000C (Android TV 7.0)
         adb: CNXN / AUTH(RSA) / OPEN shell: / OPEN sync:
 ```
 
-- D-pad, back/home/menu/info, media transport, hold-to-repeat volume, wake/sleep
+- D-pad (arrows repeat while held), back/home/menu/info, media transport, hold-to-repeat volume, wake/sleep
 - App launcher by package (`monkey -c android.intent.category.LEANBACK_LAUNCHER`)
 - Plex library deep links (`plex://libraries/<id>/source/<n>/<library|recommended>`)
 - Live status: foreground app, power state, playback state — one `adb shell` round trip
