@@ -3,8 +3,9 @@
 //  TVRemote
 //
 //  The D-pad and everything a hand expects around it. Volume and the arrow keys repeat
-//  while held, because that is what a physical remote does; the controller's queue then
-//  paces the presses so the TV's input pipeline keeps up.
+//  while held, because that is what a physical remote does; the OK key doubles as a joystick,
+//  so a thumb can drag from it onto any arrow and keep walking without lifting; the
+//  controller's queue then paces the presses so the TV's input pipeline keeps up.
 //
 
 import SwiftUI
@@ -14,6 +15,9 @@ struct RemotePad: View {
     @Binding var showsKeyboard: Bool
 
     private let arrow: CGFloat = 60
+
+    /// The arrow the joystick centre is holding, so the ring lights the same key.
+    @State private var steered: TVKey?
 
     var body: some View {
         ScrollView(showsIndicators: false) {
@@ -72,25 +76,12 @@ struct RemotePad: View {
     }
 
     private var centerButton: some View {
-        Button {
-            Haptics.firm()
-            controller.press(.center)
-        } label: {
-            Text("OK")
-                .font(.system(size: 20, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .frame(width: 88, height: 88)
-                .background(Circle().fill(Theme.accent.opacity(0.30)))
-                .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-                .contentShape(Circle())
-        }
-        .buttonStyle(PressableStyle())
-        .accessibilityLabel("OK")
+        JoystickCenter(controller: controller, steered: $steered, diameter: 88)
     }
 
     private func arrowButton(_ key: TVKey) -> some View {
         HoldKey(key: key, controller: controller, diameter: arrow,
-                tint: .white.opacity(0.07))
+                tint: .white.opacity(0.07), isSteered: steered == key)
     }
 
     // MARK: - Rows

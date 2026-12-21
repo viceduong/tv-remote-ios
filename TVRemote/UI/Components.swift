@@ -140,29 +140,55 @@ struct KeyButton: View {
     }
 }
 
+/// The cadence every repeating control shares: one press on touch-down, a deliberate pause so
+/// a quick tap stays a single step, then a steady repeat while the thumb rests. The
+/// controller's press queue paces the sends on top of this, so the TV's input pipeline keeps
+/// up instead of being flooded.
+@MainActor
+enum KeyRepeat {
+    static let initialDelay: UInt64 = 450_000_000
+    static let interval: UInt64 = 170_000_000
+
+    /// Sends the first press now and returns the task that sends the rest. Cancelling the task
+    /// ends the repeat; the caller owns it.
+    static func start(_ controller: TVRemoteController, key: TVKey) -> Task<Void, Never> {
+        controller.press(key)
+        return Task { @MainActor in
+            try? await Task.sleep(nanoseconds: initialDelay)
+            while !Task.isCancelled {
+                controller.press(key)
+                try? await Task.sleep(nanoseconds: interval)
+            }
+        }
+    }
+}
+
 /// A key that fires on touch-down and keeps firing while the thumb rests on it.
 ///
 /// The D-pad arrows and the volume rocker are the controls people hold down, and a single
-/// press per touch reads as a stuck button on a TV. The first repeat waits out a deliberate
-/// tap, then repeats at a steady cadence; the controller's press queue paces the sends so
-/// the TV's input pipeline is not flooded.
+/// press per touch reads as a stuck button on a TV.
 struct HoldKey: View {
     let key: TVKey
     let controller: TVRemoteController
     var diameter: CGFloat = 54
     var tint: Color = Theme.key
+    /// Set when the joystick centre is holding this key, so the arrow lights up with the same
+    /// feedback a thumb on it would give.
+    var isSteered = false
 
     @State private var repeatTask: Task<Void, Never>?
     @State private var isHeld = false
+
+    private var isLit: Bool { isHeld || isSteered }
 
     var body: some View {
         KeyGlyph(key: key, size: diameter * 0.36)
             .foregroundStyle(.white.opacity(controller.isConnected ? 1 : 0.3))
             .frame(width: diameter, height: diameter)
-            .background(Circle().fill(isHeld ? Theme.keyBright : tint))
+            .background(Circle().fill(isLit ? Theme.keyBright : tint))
             .overlay(Circle().strokeBorder(.white.opacity(0.09), lineWidth: 1))
-            .scaleEffect(isHeld ? 0.94 : 1)
-            .animation(.easeOut(duration: 0.12), value: isHeld)
+            .scaleEffect(isLit ? 0.94 : 1)
+            .animation(.easeOut(duration: 0.12), value: isLit)
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -179,15 +205,7 @@ struct HoldKey: View {
         guard !isHeld else { return }
         isHeld = true
         Haptics.tap()
-        controller.press(key)
-        repeatTask = Task { @MainActor in
-            // A short pause keeps a deliberate tap from becoming a double step.
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            while !Task.isCancelled {
-                controller.press(key)
-                try? await Task.sleep(nanoseconds: 170_000_000)
-            }
-        }
+        repeatTask = KeyRepeat.start(controller, key: key)
     }
 
     @MainActor
@@ -195,6 +213,90 @@ struct HoldKey: View {
         isHeld = false
         repeatTask?.cancel()
         repeatTask = nil
+    }
+}
+
+/// The OK key that also steers: a tap clicks OK, a drag away from it holds whichever arrow the
+/// thumb points at, and keeps holding it until the thumb comes back to the middle or lifts.
+///
+/// This is the shape a hand expects from the ring of arrows around it — you should not have to
+/// find a 60pt circle with your thumb to walk down a list. Sliding across a direction switches
+/// the held arrow; a drag that never engaged one still clicks OK on release, and one that did
+/// does not, so steering never leaves a stray selection behind.
+struct JoystickCenter: View {
+    let controller: TVRemoteController
+    /// The arrow being held by the drag, so the ring can light the same key.
+    @Binding var steered: TVKey?
+    var diameter: CGFloat = 88
+
+    @State private var repeatTask: Task<Void, Never>?
+    @State private var active: TVKey?
+    @State private var isDown = false
+    @State private var hasSteered = false
+
+    var body: some View {
+        Text("OK")
+            .font(.system(size: 20, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .frame(width: diameter, height: diameter)
+            .background(Circle().fill(Theme.accent.opacity(isDown ? 0.45 : 0.30)))
+            .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+            .scaleEffect(isDown ? 0.94 : 1)
+            .animation(.easeOut(duration: 0.12), value: isDown)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        moved(value.translation)
+                    }
+                    .onEnded { _ in
+                        lifted()
+                    }
+            )
+            .onDisappear { finish() }
+            .accessibilityLabel("OK")
+            .accessibilityHint("Drag in a direction to repeat that arrow")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { controller.press(.center) }
+    }
+
+    @MainActor
+    private func moved(_ translation: CGSize) {
+        if !isDown {
+            isDown = true
+            Haptics.tap()
+        }
+        let key = JoystickSteer.key(for: translation, diameter: diameter, isEngaged: active != nil)
+        guard key != active else { return }
+        repeatTask?.cancel()
+        repeatTask = nil
+        active = key
+        steered = key
+        if let key {
+            hasSteered = true
+            Haptics.tap()
+            repeatTask = KeyRepeat.start(controller, key: key)
+        }
+    }
+
+    @MainActor
+    private func lifted() {
+        let clicked = !hasSteered
+        finish()
+        if clicked {
+            Haptics.firm()
+            controller.press(.center)
+        }
+    }
+
+    @MainActor
+    private func finish() {
+        repeatTask?.cancel()
+        repeatTask = nil
+        active = nil
+        steered = nil
+        isDown = false
+        hasSteered = false
     }
 }
 
