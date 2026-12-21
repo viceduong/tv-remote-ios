@@ -73,8 +73,9 @@ enum RemoteEvent: Equatable {
     case volume(TVVolume)
     case currentApp(package: String, imeCounter: Int32, fieldCounter: Int32)
     case pingRequest(val1: Int32)
-    /// The TV refused something. It names the offending message and then closes the
-    /// connection, so this is always the last thing heard from it.
+    /// The TV refused something and named the message it would not take. It does not by itself
+    /// end the session: the reference client logs it and keeps reading, and the socket closes on
+    /// the TV's own terms, so the pump surfaces this as a note and keeps going.
     case refused(String)
     case unhandled(field: UInt32)
 }

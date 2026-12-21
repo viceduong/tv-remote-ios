@@ -76,6 +76,9 @@ enum GoogleTVUpdate: Equatable {
     case volume(TVVolume)
     case app(String)
     case closed(String)
+    /// The TV refused one message but the session is still open. It goes to the log and
+    /// nowhere else: nothing about the remote's state changed.
+    case note(String)
 }
 
 /// The volume moves the app can ask for.
@@ -349,7 +352,11 @@ final class GoogleTVRemote: @unchecked Sendable {
             }
 
         case .refused(let reason):
-            throw GoogleTVError.refused(reason)
+            // A refusal names one message the TV would not take; it is not the TV hanging up.
+            // The reference client logs it and keeps reading, and the connection is still the
+            // TV's to close — so ending the pump here turned one rejected message into
+            // "Connection failed" over a session the TV was still holding open.
+            onUpdate?(.note(reason))
 
         case .unhandled:
             break

@@ -398,6 +398,8 @@ final class TVRemoteController: ObservableObject {
         case .app(let package):
             currentApp = package
             state.foreground = package
+        case .note(let text):
+            record(text, kind: .error)
         case .closed(let reason):
             guard isConnected else { return }
             queuedKeys.removeAll()

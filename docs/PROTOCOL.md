@@ -200,3 +200,13 @@ Each `next` now carries a waiter identity, its own deadline task is cancelled wh
 failure or another expiry settles the wait, and a late timer whose identity no longer matches is
 ignored. `TVRemoteTests/InboxTests.swift` pins that an earlier answered deadline cannot expire a
 later receive while a genuinely silent receive still times out.
+
+### A refusal is one message, not the end of the session
+
+`remote_error` (field 3) carries a bool and a copy of the message the TV would not take, and the
+reference client does exactly one thing with it: log it. The session carries on, because the
+connection is still the TV's to close. The app used to throw on that event out of the read loop,
+so one rejected message ended a live session and the pill said "Connection failed" over a link
+the TV had not touched — the same symptom as a real drop with none of the cause. The pump now
+reports it as `GoogleTVUpdate.note`, which lands in the activity log and changes no state, and
+the socket closing is what ends the session if the TV does hang up.
