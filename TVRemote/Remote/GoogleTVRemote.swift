@@ -451,7 +451,8 @@ final class GoogleTVRemote: @unchecked Sendable {
     /// The session stays open afterwards: the TV holds it until the secret arrives, and closes
     /// it if that takes longer than it is prepared to wait, so the code has to be entered on a
     /// live connection rather than a new one.
-    func startPairing(timeout: TimeInterval = 10) async throws {
+    func startPairing(timeout: TimeInterval? = nil) async throws {
+        let timeout = timeout ?? stepTimeout
         endPairing()
         guard let tls = identity.tlsIdentity else {
             throw GoogleTVError.unusableIdentity("the stored key and certificate could not be presented together")
@@ -487,7 +488,8 @@ final class GoogleTVRemote: @unchecked Sendable {
     ///
     /// The digest is checked here before it is sent: the TV's proof is the same check in reverse,
     /// and a code that fails it is a typo the TV would otherwise log as a failed attempt.
-    func finishPairing(code: PairingCode, timeout: TimeInterval = 10) async throws {
+    func finishPairing(code: PairingCode, timeout: TimeInterval? = nil) async throws {
+        let timeout = timeout ?? stepTimeout
         guard let link = currentPairingLink else {
             throw GoogleTVError.closed("Pairing is not in progress, so there is no code to prove.")
         }
@@ -543,6 +545,15 @@ final class GoogleTVRemote: @unchecked Sendable {
         // broken session rather than a slow user.
         try PairingMessage.parse(try await link.receive(timeout: timeout))
     }
+
+    /// How long one pairing step may take before it counts as silence.
+    ///
+    /// Pairing is three round trips — request, encodings, configuration — before the TV paints
+    /// the code, and each one also waits on the TV drawing its own prompt. Ten seconds is
+    /// generous across a home network and thin over a forwarded port, where the same step pays
+    /// the internet's round trip as well; a code that never appeared because a step timed out
+    /// reads exactly like a TV that ignored the request.
+    private var stepTimeout: TimeInterval { endpoint.isLocal ? 10 : 20 }
 
     // MARK: - Closing
 

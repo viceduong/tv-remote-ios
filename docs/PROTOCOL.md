@@ -233,7 +233,16 @@ The app therefore treats the address as a host plus three ports (`TVEndpoint`):
   address, because one text field cannot honestly carry three ports;
 - probes and waits widen their deadlines for a host that is not on the phone's own network
   (1.5 s → 3 s for a connect follow-up probe, 0.8 s → 2 s while polling, 3 s → 6 s for the manual
-  test), and the failure wording for a public name drops the LAN advice ("join the TV's Wi-Fi",
-  "wake the TV's Wi-Fi") in favour of the phone's connection and the port forward;
+  test, 10 s → 20 s per pairing step), and the failure wording for a public name drops the LAN
+  advice ("join the TV's Wi-Fi", "wake the TV's Wi-Fi") in favour of the phone's connection and
+  the port forward;
 - Bonjour discovery, the /24 sweep and Wake-on-LAN are LAN-only by nature and stay best-effort:
   a scan finds the TV on the phone's own network and never over the internet.
+
+One operational trap, learned the hard way: a router port forward names the TV's LAN address,
+and the TV takes its address from DHCP. When the lease moved (192.168.1.32 → 192.168.1.11) the
+forwards kept pointing at the old one, and the symptom was not "wrong address" but "pairing
+shows no code" — the phone dialled `tv.2031.lol`, the router accepted the connection, and then
+forwarded it to a host that was no longer the TV. A static lease for the TV is what keeps the
+internet path honest; the app cannot see this from the phone, because nothing about the failure
+is different from a TV that is switched off.
