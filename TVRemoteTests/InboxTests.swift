@@ -43,6 +43,15 @@ final class InboxTests: XCTestCase {
         }
     }
 
+    func testAReceiveWithoutADeadlineWaitsThroughSilence() async throws {
+        let inbox = MessageInbox()
+        let waiting = Task { try await inbox.next(timeout: nil) }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        inbox.push(Data([0x03]))
+        let value = try await waiting.value
+        XCTAssertEqual(value, Data([0x03]))
+    }
+
     func testAFailedInboxRepeatsTheFailure() async throws {
         let inbox = MessageInbox()
         let waiting = Task { try await inbox.next(timeout: 5) }

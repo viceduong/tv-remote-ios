@@ -63,11 +63,12 @@ enum LinkError: LocalizedError, Equatable {
 /// exchange needs its own deadline; a single-consumer queue with a resumable waiter states that
 /// contract directly.
 ///
-/// Each `next` call owns its deadline. The timer used to be fire-and-forget with no record of
-/// which call armed it, so the timer from an *earlier* receive expired whatever waiter happened
-/// to be pending when it fired: with the TV pinging every five seconds the pump is almost always
-/// waiting, so the timer armed by the first receive killed the session thirty seconds later, and
-/// the app reported a dropped connection over and over for no reason the TV knew about.
+/// Each `next` call owns its deadline, and a call may ask for none. The timer used to be
+/// fire-and-forget with no record of which call armed it, so the timer from an *earlier* receive
+/// expired whatever waiter happened to be pending when it fired. The session's read loop asks
+/// for no deadline at all: a TV that has stopped talking — power cut, panel off, Wi-Fi asleep —
+/// is noticed by the socket through TCP keepalive, not by a stopwatch invented here, because
+/// the protocol has no client-side ping and a quiet TV is still a healthy one.
 final class MessageInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [Data] = []
@@ -107,8 +108,9 @@ final class MessageInbox: @unchecked Sendable {
         waiter?.resume(throwing: error)
     }
 
-    /// The next message, or an error when the connection ends or the deadline passes.
-    func next(timeout: TimeInterval) async throws -> Data {
+    /// The next message, or an error when the connection ends or the deadline passes. Pass
+    /// `nil` to wait for the socket and the TV alone.
+    func next(timeout: TimeInterval?) async throws -> Data {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             lock.lock()
             if !pending.isEmpty {
@@ -124,9 +126,11 @@ final class MessageInbox: @unchecked Sendable {
             }
             waiter = continuation
             waiterID &+= 1
-            let id = waiterID
-            deadline = after(timeout) { [weak self] in
-                self?.expire(waiterID: id)
+            if let timeout {
+                let id = waiterID
+                deadline = after(timeout) { [weak self] in
+                    self?.expire(waiterID: id)
+                }
             }
             lock.unlock()
         }
@@ -258,6 +262,14 @@ final class GoogleTVLink: @unchecked Sendable {
 
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
+        // The session's read loop waits without a deadline, so the kernel is what notices a TV
+        // that vanished mid-session: keepalive probes after fifteen seconds of silence, four of
+        // them five seconds apart. The protocol has no client ping, and a silent socket is
+        // otherwise indistinguishable from a dead one until it is probed.
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdleTime = 15
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 4
 
         let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.allowLocalEndpointReuse = true
@@ -408,8 +420,8 @@ final class GoogleTVLink: @unchecked Sendable {
         return isUp
     }
 
-    /// The next message from the TV.
-    func receive(timeout: TimeInterval = defaultTimeout) async throws -> Data {
+    /// The next message from the TV. `nil` waits for a message or for the socket to end.
+    func receive(timeout: TimeInterval? = defaultTimeout) async throws -> Data {
         try await inbox.next(timeout: timeout)
     }
 

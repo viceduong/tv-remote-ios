@@ -118,11 +118,6 @@ final class GoogleTVRemote: @unchecked Sendable {
     /// The pairing port, and the port that proves the TV is up when the api port refuses.
     static let pairPort: UInt16 = 6467
 
-    /// How long the link may be silent before it is treated as dead. The TV pings every five
-    /// seconds whenever it has nothing else to say, so half a minute of silence is six missed
-    /// pings and a socket that only looks open.
-    static let idleTimeout: TimeInterval = 30
-
     let host: String
     let identity: ClientIdentity
     /// The name the TV shows in its pairing dialog.
@@ -291,7 +286,11 @@ final class GoogleTVRemote: @unchecked Sendable {
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    let body = try await link.receive(timeout: Self.idleTimeout)
+                    // No deadline on a session read: the TV stops pinging when it is powering
+                    // down or its panel is off, and that silence says nothing about whether the
+                    // socket is still there. Losing the session is the socket's call (keepalive
+                    // or an error), not a stopwatch's.
+                    let body = try await link.receive(timeout: nil)
                     try await self.handle(try RemoteMessage.parse(body), on: link, ready: ready)
                 } catch {
                     let outcome = Self.failure(for: error)
