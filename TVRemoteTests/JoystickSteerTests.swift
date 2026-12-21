@@ -39,4 +39,23 @@ final class JoystickSteerTests: XCTestCase {
         XCTAssertNil(JoystickSteer.key(for: CGSize(width: 6, height: 0), diameter: diameter,
                                        isEngaged: true))
     }
+
+    func testTheDeflectionPuckStopsAtTheGateAndKeepsItsDirection() {
+        // Inside the gate the puck follows the thumb exactly.
+        let inside = JoystickSteer.deflection(for: CGSize(width: 10, height: -5), diameter: diameter)
+        XCTAssertEqual(inside.width, 10)
+        XCTAssertEqual(inside.height, -5)
+
+        // Past the gate only the length is clamped; a thumb dragged off the button still reads as
+        // a full push in the direction it went.
+        let gate = diameter * JoystickSteer.deflectionRatio
+        let far = JoystickSteer.deflection(for: CGSize(width: 300, height: 0), diameter: diameter)
+        XCTAssertEqual(far.width, gate, accuracy: 0.001)
+        XCTAssertEqual(far.height, 0, accuracy: 0.001)
+
+        let diagonal = JoystickSteer.deflection(for: CGSize(width: 300, height: 300),
+                                                diameter: diameter)
+        XCTAssertEqual(hypot(diagonal.width, diagonal.height), gate, accuracy: 0.001)
+        XCTAssertEqual(diagonal.width, diagonal.height, accuracy: 0.001)
+    }
 }

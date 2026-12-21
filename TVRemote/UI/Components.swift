@@ -38,6 +38,7 @@ enum Theme {
 enum Haptics {
     private static let light = UIImpactFeedbackGenerator(style: .light)
     private static let rigid = UIImpactFeedbackGenerator(style: .rigid)
+    private static let selection = UISelectionFeedbackGenerator()
 
     static func tap() {
         light.impactOccurred(intensity: 0.7)
@@ -47,6 +48,22 @@ enum Haptics {
     static func firm() {
         rigid.impactOccurred(intensity: 0.9)
         rigid.prepare()
+    }
+
+    /// One click per repeated press, in step with the key the TV receives. Softer than a tap on
+    /// purpose: it fires about six times a second for as long as a thumb rests, and at tap
+    /// strength that stops reading as a key and starts reading as a rattle.
+    static func tick() {
+        light.impactOccurred(intensity: 0.33)
+        light.prepare()
+    }
+
+    /// The stick crossing into a new direction — the click a real joystick makes at its gate.
+    /// A selection change rather than an impact, so a direction switch is distinguishable from
+    /// the presses that follow it without looking at the phone.
+    static func engage() {
+        selection.selectionChanged()
+        selection.prepare()
     }
 }
 
@@ -149,17 +166,65 @@ enum KeyRepeat {
     static let initialDelay: UInt64 = 450_000_000
     static let interval: UInt64 = 170_000_000
 
-    /// Sends the first press now and returns the task that sends the rest. Cancelling the task
-    /// ends the repeat; the caller owns it.
-    static func start(_ controller: TVRemoteController, key: TVKey) -> Task<Void, Never> {
+    /// Sends the first press now and returns the task that sends the rest. `onRepeat` runs with
+    /// every *repeated* press — not the first, which the caller has already answered with its
+    /// touch-down feedback — so the control can flash and click in step with the TV. Cancelling
+    /// the task ends the repeat; the caller owns it.
+    static func start(
+        _ controller: TVRemoteController,
+        key: TVKey,
+        onRepeat: @escaping @MainActor () -> Void = {}
+    ) -> Task<Void, Never> {
         controller.press(key)
         return Task { @MainActor in
             try? await Task.sleep(nanoseconds: initialDelay)
             while !Task.isCancelled {
                 controller.press(key)
+                onRepeat()
                 try? await Task.sleep(nanoseconds: interval)
             }
         }
+    }
+}
+
+/// The visual half of one repeated press: a ring that flashes out and fades before the next
+/// tick arrives, so a held key reads as ticking rather than as merely lit.
+///
+/// The fade is started one frame after the flash. A value written to 1 and animated back to 0
+/// in the same run-loop turn never reaches the screen — SwiftUI diffs the frame against 0 and
+/// sees no change — so the flash needs its own turn to land.
+@MainActor
+enum PressFlash {
+    private static let frame: UInt64 = 16_000_000
+    private static let fade: Double = 0.14
+
+    static func fire(_ pulse: Binding<CGFloat>) {
+        pulse.wrappedValue = 1
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: frame)
+            withAnimation(.easeOut(duration: fade)) { pulse.wrappedValue = 0 }
+        }
+    }
+}
+
+private struct PressRipple: ViewModifier {
+    var pulse: CGFloat
+
+    func body(content: Content) -> some View {
+        content.overlay(
+            Circle()
+                .strokeBorder(Color.white.opacity(0.55), lineWidth: 2)
+                .scaleEffect(1 + 0.18 * pulse)
+                .opacity(Double(pulse))
+                .allowsHitTesting(false)
+        )
+    }
+}
+
+extension View {
+    /// Flashes a ripple in step with a repeat's `pulse`.
+    func pressRipple(_ pulse: CGFloat) -> some View {
+        modifier(PressRipple(pulse: pulse))
     }
 }
 
@@ -178,6 +243,7 @@ struct HoldKey: View {
 
     @State private var repeatTask: Task<Void, Never>?
     @State private var isHeld = false
+    @State private var pulse: CGFloat = 0
 
     private var isLit: Bool { isHeld || isSteered }
 
@@ -187,6 +253,7 @@ struct HoldKey: View {
             .frame(width: diameter, height: diameter)
             .background(Circle().fill(isLit ? Theme.keyBright : tint))
             .overlay(Circle().strokeBorder(.white.opacity(0.09), lineWidth: 1))
+            .pressRipple(pulse)
             .scaleEffect(isLit ? 0.94 : 1)
             .animation(.easeOut(duration: 0.12), value: isLit)
             .contentShape(Circle())
@@ -205,12 +272,16 @@ struct HoldKey: View {
         guard !isHeld else { return }
         isHeld = true
         Haptics.tap()
-        repeatTask = KeyRepeat.start(controller, key: key)
+        repeatTask = KeyRepeat.start(controller, key: key) {
+            Haptics.tick()
+            PressFlash.fire($pulse)
+        }
     }
 
     @MainActor
     private func end() {
         isHeld = false
+        pulse = 0
         repeatTask?.cancel()
         repeatTask = nil
     }
@@ -233,6 +304,8 @@ struct JoystickCenter: View {
     @State private var active: TVKey?
     @State private var isDown = false
     @State private var hasSteered = false
+    @State private var pulse: CGFloat = 0
+    @State private var thumb: CGSize = .zero
 
     var body: some View {
         Text("OK")
@@ -241,6 +314,8 @@ struct JoystickCenter: View {
             .frame(width: diameter, height: diameter)
             .background(Circle().fill(Theme.accent.opacity(isDown ? 0.45 : 0.30)))
             .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+            .overlay(puck)
+            .pressRipple(pulse)
             .scaleEffect(isDown ? 0.94 : 1)
             .animation(.easeOut(duration: 0.12), value: isDown)
             .contentShape(Circle())
@@ -260,22 +335,38 @@ struct JoystickCenter: View {
             .accessibilityAction { controller.press(.center) }
     }
 
+    /// A puck that follows the thumb inside the gate, so how far the stick is pushed is visible
+    /// on the control itself and not only on the TV.
+    private var puck: some View {
+        Circle()
+            .fill(Color.white.opacity(isDown ? 0.22 : 0))
+            .frame(width: diameter * 0.26, height: diameter * 0.26)
+            .offset(x: thumb.width, y: thumb.height)
+            .animation(.easeOut(duration: 0.08), value: thumb)
+            .allowsHitTesting(false)
+    }
+
     @MainActor
     private func moved(_ translation: CGSize) {
         if !isDown {
             isDown = true
             Haptics.tap()
         }
+        thumb = JoystickSteer.deflection(for: translation, diameter: diameter)
         let key = JoystickSteer.key(for: translation, diameter: diameter, isEngaged: active != nil)
         guard key != active else { return }
         repeatTask?.cancel()
         repeatTask = nil
         active = key
         steered = key
+        pulse = 0
         if let key {
             hasSteered = true
-            Haptics.tap()
-            repeatTask = KeyRepeat.start(controller, key: key)
+            Haptics.engage()
+            repeatTask = KeyRepeat.start(controller, key: key) {
+                Haptics.tick()
+                PressFlash.fire($pulse)
+            }
         }
     }
 
@@ -297,6 +388,8 @@ struct JoystickCenter: View {
         steered = nil
         isDown = false
         hasSteered = false
+        pulse = 0
+        thumb = .zero
     }
 }
 
