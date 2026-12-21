@@ -267,7 +267,7 @@ final class GoogleTVLink: @unchecked Sendable {
         // them five seconds apart. The protocol has no client ping, and a silent socket is
         // otherwise indistinguishable from a dead one until it is probed.
         tcp.enableKeepalive = true
-        tcp.keepaliveIdleTime = 15
+        tcp.keepaliveIdle = 15
         tcp.keepaliveInterval = 5
         tcp.keepaliveCount = 4
 
