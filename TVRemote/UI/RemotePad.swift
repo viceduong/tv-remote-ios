@@ -7,9 +7,9 @@
 //  so a thumb can drag from it onto any arrow and keep walking without lifting; the
 //  controller's queue then paces the presses so the TV's input pipeline keeps up.
 //
-//  Skip and volume sit at the top, then play/pause on its own, then the pad — the control a
-//  thumb rests on for whole seconds — followed by the navigation keys, with wake and sleep at
-//  the very bottom.
+//  Volume sits at the top with the whole transport row (rewind, previous, play/pause, next,
+//  forward) under it, then the pad — the control a thumb rests on for whole seconds — followed
+//  by the navigation keys, with wake and sleep at the very bottom.
 //
 
 import SwiftUI
@@ -26,9 +26,8 @@ struct RemotePad: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 16) {
-                transportRow
                 volumeRow
-                playRow
+                transportRow
                 dPad
                 systemRow
                 powerRow
@@ -116,6 +115,20 @@ struct RemotePad: View {
             KeyButton(symbol: TVKey.previous.systemImage, title: "Previous", diameter: 46) {
                 controller.press(.previous)
             }
+            Button {
+                Haptics.firm()
+                controller.press(.playPause)
+            } label: {
+                Image(systemName: TVKey.playPause.systemImage)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 66, height: 66)
+                    .background(Circle().fill(Theme.accent.opacity(0.30)))
+                    .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel("Play or pause")
             KeyButton(symbol: TVKey.next.systemImage, title: "Next", diameter: 46) {
                 controller.press(.next)
             }
@@ -123,25 +136,6 @@ struct RemotePad: View {
                 controller.press(.fastForward)
             }
         }
-    }
-
-    /// Play/pause sits on its own between the volume rocker and the pad: it is the one transport
-    /// key a thumb finds by position rather than by looking.
-    private var playRow: some View {
-        Button {
-            Haptics.firm()
-            controller.press(.playPause)
-        } label: {
-            Image(systemName: TVKey.playPause.systemImage)
-                .font(.system(size: 24, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 72, height: 72)
-                .background(Circle().fill(Theme.accent.opacity(0.30)))
-                .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-                .contentShape(Circle())
-        }
-        .buttonStyle(PressableStyle())
-        .accessibilityLabel("Play or pause")
     }
 
     private var volumeRow: some View {
