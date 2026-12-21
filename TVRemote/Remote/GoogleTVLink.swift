@@ -61,18 +61,32 @@ enum LinkError: LocalizedError, Equatable {
 ///
 /// A stream would be more idiomatic, but pairing is strictly one exchange at a time and every
 /// exchange needs its own deadline; a single-consumer queue with a resumable waiter states that
-/// contract directly, and a late timer simply finds no waiter and does nothing.
+/// contract directly.
+///
+/// Each `next` call owns its deadline. The timer used to be fire-and-forget with no record of
+/// which call armed it, so the timer from an *earlier* receive expired whatever waiter happened
+/// to be pending when it fired: with the TV pinging every five seconds the pump is almost always
+/// waiting, so the timer armed by the first receive killed the session thirty seconds later, and
+/// the app reported a dropped connection over and over for no reason the TV knew about.
 final class MessageInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [Data] = []
     private var waiter: CheckedContinuation<Data, Error>?
     private var failure: Error?
+    /// The identity of the pending waiter, so a deadline armed for an older call finds the
+    /// waiter it was meant for gone instead of expiring its successor.
+    private var waiterID: UInt64 = 0
+    private var deadline: Task<Void, Never>?
 
     func push(_ message: Data) {
         lock.lock()
         if let waiter {
             self.waiter = nil
+            self.waiterID &+= 1
+            let timer = deadline
+            deadline = nil
             lock.unlock()
+            timer?.cancel()
             waiter.resume(returning: message)
         } else {
             pending.append(message)
@@ -85,7 +99,11 @@ final class MessageInbox: @unchecked Sendable {
         failure = error
         let waiter = self.waiter
         self.waiter = nil
+        self.waiterID &+= 1
+        let timer = deadline
+        deadline = nil
         lock.unlock()
+        timer?.cancel()
         waiter?.resume(throwing: error)
     }
 
@@ -105,20 +123,24 @@ final class MessageInbox: @unchecked Sendable {
                 return
             }
             waiter = continuation
-            lock.unlock()
-            _ = after(timeout) { [weak self] in
-                self?.expire()
+            waiterID &+= 1
+            let id = waiterID
+            deadline = after(timeout) { [weak self] in
+                self?.expire(waiterID: id)
             }
+            lock.unlock()
         }
     }
 
-    private func expire() {
+    private func expire(waiterID: UInt64) {
         lock.lock()
-        guard let waiter else {
+        guard let waiter, self.waiterID == waiterID else {
             lock.unlock()
             return
         }
         self.waiter = nil
+        self.waiterID &+= 1
+        deadline = nil
         lock.unlock()
         waiter.resume(throwing: LinkError.timeout("the TV did not answer in time"))
     }

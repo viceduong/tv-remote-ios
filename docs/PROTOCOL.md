@@ -178,3 +178,25 @@ So `PanelPower` in the app never sends 223 or 224. It sends 26 — the toggling 
 when the TV's own `remote_power` report says the toggle moves the panel towards the requested
 state; when the request is already satisfied, or the TV has not reported yet, it presses nothing
 and says so in the console.
+
+## 8. Session liveness: the TV pings, and each read owns its deadline
+
+Measured on the KD-49X8000C (2026-12-17): once the remote session is up, the TV sends
+`remote_ping_request` every five seconds whenever it has nothing else to say, and it expects
+`remote_ping_response` carrying the request's `val1` back. The reference client
+(`androidtvremote2`) answers each ping and notes that the server closes a connection after three
+unanswered ones — roughly fifteen seconds of a client that stops answering.
+
+`TVRemote/Remote/GoogleTVRemote.swift` already answered pings inline in the read loop, so the
+remaining way for a healthy session to die was the read loop's own deadline. `MessageInbox
+.next(timeout:)` armed a fire-and-forget `after(timeout)` timer with no record of which call
+armed it, and `expire()` resumed whatever waiter was pending when it fired. Because the TV pings
+every five seconds, the pump is waiting almost all of the time, so the first receive's thirty
+second timer expired a live waiter about thirty seconds after connect and the session ended with
+"the TV did not answer in time" — reported in the app as a dropped connection, again and again,
+for a TV that was answering every ping.
+
+Each `next` now carries a waiter identity, its own deadline task is cancelled when a message,
+failure or another expiry settles the wait, and a late timer whose identity no longer matches is
+ignored. `TVRemoteTests/InboxTests.swift` pins that an earlier answered deadline cannot expire a
+later receive while a genuinely silent receive still times out.
